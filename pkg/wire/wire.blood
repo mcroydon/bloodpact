@@ -1,0 +1,309 @@
+/// Deterministic binary framing, BLAKE3-128 hash-chaining, and zero-trap wire codec for `bloodpact`.
+///
+/// Pure sans-I/O (`caps: []`, zero `unsafe`). All wire readers perform explicit bounds checks
+/// so untrusted or corrupted network/disk bytes return `Error` instead of trapping.
+namespace wire;
+
+pub const BLOODPACT_VERSION: str = "0.1.0"
+pub const FRAME_MAGIC: u32 = 0x54435042u32 // "BPCT" little-endian
+pub const FRAME_HEADER_LEN: u64 = 12u64
+pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216u64 // 16 MiB cap
+
+/// 128-bit cryptographic digest (truncated BLAKE3) used for VSR header/body checksums
+/// and hash-chained log entries (TigerBeetle / PAR style).
+@derive(Copy, Eq)
+pub struct Hash128 {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub const HASH_ZERO: Hash128 = Hash128 { lo: 0u64, hi: 0u64 }
+
+pub fn Hash128.is_zero(this: Hash128) -> bool {
+    this.lo == 0u64 && this.hi == 0u64
+}
+
+pub fn Hash128.to_hex(this: Hash128) -> str {
+    let hex_chars: [u8; 16] = [
+        48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+        56u8, 57u8, 97u8, 98u8, 99u8, 100u8, 101u8, 102u8,
+    ]
+    let out: Vec<u8> = Vec.with_capacity(32u64)
+    let words: [u64; 2] = [this.lo, this.hi]
+    for w in 0u64..2u64 {
+        let v = words[w]
+        for b in 0u64..8u64 {
+            let byte = ((v >> (b * 8u64)) & 0xffu64).to_u8()
+            out.push(hex_chars[((byte >> 4u8) & 0x0fu8).to_u64()])
+            out.push(hex_chars[(byte & 0x0fu8).to_u64()])
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Computes a 128-bit BLAKE3 digest of `data`.
+pub fn blake3_128(data: [u8]) -> Hash128 {
+    let h = std.hash.Blake3.new()
+    h.update(data)
+    let digest = h.finish()
+    hash128_from_digest(digest)
+}
+
+/// Computes a 128-bit BLAKE3 digest chaining `parent` with `data`.
+pub fn blake3_128_chained(parent: Hash128, data: [u8]) -> Hash128 {
+    let h = std.hash.Blake3.new()
+    let pbuf: [u8; 16] = [0u8; 16]
+    write_u64_le_arr(mut pbuf, 0u64, parent.lo)
+    write_u64_le_arr(mut pbuf, 8u64, parent.hi)
+    h.update(pbuf)
+    h.update(data)
+    let digest = h.finish()
+    hash128_from_digest(digest)
+}
+
+priv fn hash128_from_digest(d: [u8; 32]) -> Hash128 {
+    let lo = read_u64_le_arr32(d, 0u64)
+    let hi = read_u64_le_arr32(d, 8u64)
+    Hash128 { lo, hi }
+}
+
+priv fn write_u64_le_arr(mut buf: [u8; 16], off: u64, v: u64) {
+    for i in 0u64..8u64 {
+        buf[off + i] = ((v >> (i * 8u64)) & 0xffu64).to_u8()
+    }
+}
+
+priv fn read_u64_le_arr32(buf: [u8; 32], off: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..8u64 {
+        v = v | (buf[off + i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+/// Wire framing / decoding error.
+@derive(Copy, Eq)
+pub enum Error {
+    Truncated
+    BadMagic
+    ChecksumMismatch
+    PayloadTooLarge
+    InvalidTag
+    InvalidUtf8
+}
+
+/// Deterministic little-endian binary writer backed by `Vec<u8>`.
+pub struct Writer {
+    pub buf: Vec<u8>
+}
+
+pub fn Writer.new() -> Writer {
+    Writer { buf: Vec.with_capacity(128u64) }
+}
+
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer { buf: Vec.with_capacity(cap) }
+}
+
+pub fn Writer.put_u8(mut this: Writer, v: u8) {
+    this.buf.push(v)
+}
+
+pub fn Writer.put_bool(mut this: Writer, v: bool) {
+    this.buf.push(if v { 1u8 } else { 0u8 })
+}
+
+pub fn Writer.put_u16_le(mut this: Writer, v: u16) {
+    this.buf.push((v & 0xffu16).to_u8())
+    this.buf.push(((v >> 8u16) & 0xffu16).to_u8())
+}
+
+pub fn Writer.put_u32_le(mut this: Writer, v: u32) {
+    this.buf.push((v & 0xffu32).to_u8())
+    this.buf.push(((v >> 8u32) & 0xffu32).to_u8())
+    this.buf.push(((v >> 16u32) & 0xffu32).to_u8())
+    this.buf.push(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+pub fn Writer.put_u64_le(mut this: Writer, v: u64) {
+    for i in 0u64..8u64 {
+        this.buf.push(((v >> (i * 8u64)) & 0xffu64).to_u8())
+    }
+}
+
+pub fn Writer.put_hash128(mut this: Writer, h: Hash128) {
+    this.put_u64_le(h.lo)
+    this.put_u64_le(h.hi)
+}
+
+pub fn Writer.put_bytes(mut this: Writer, data: [u8]) {
+    this.put_u32_le(data.len().to_u32())
+    for i in 0u64..data.len() { this.buf.push(data[i]) }
+}
+
+pub fn Writer.put_str(mut this: Writer, s: str) {
+    let raw = std.bytes.of_str(s)
+    this.put_bytes(raw)
+}
+
+pub fn Writer.as_bytes(this: Writer) -> [u8] {
+    this.buf
+}
+
+pub fn Writer.into_bytes(move this: Writer) -> Vec<u8> {
+    this.buf
+}
+
+/// Zero-trap checked little-endian binary reader.
+@derive(Copy)
+pub struct Reader {
+    data: [u8]
+    pos: u64
+}
+
+pub fn Reader.new(data: [u8]) -> Reader {
+    Reader { data, pos: 0u64 }
+}
+
+pub fn Reader.remaining(this: Reader) -> u64 {
+    if this.pos >= this.data.len() { 0u64 } else { this.data.len() - this.pos }
+}
+
+pub fn Reader.read_u8(mut this: Reader) -> u8 fails { Error } {
+    if this.remaining() < 1u64 { fail Error.Truncated }
+    let v = this.data[this.pos]
+    this.pos = this.pos + 1u64
+    v
+}
+
+pub fn Reader.read_bool(mut this: Reader) -> bool fails { Error } {
+    let b = this.read_u8()?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail Error.InvalidTag
+    }
+}
+
+pub fn Reader.read_u16_le(mut this: Reader) -> u16 fails { Error } {
+    if this.remaining() < 2u64 { fail Error.Truncated }
+    let p = this.pos
+    let v = this.data[p].to_u16() | (this.data[p + 1u64].to_u16() << 8u16)
+    this.pos = p + 2u64
+    v
+}
+
+pub fn Reader.read_u32_le(mut this: Reader) -> u32 fails { Error } {
+    if this.remaining() < 4u64 { fail Error.Truncated }
+    let p = this.pos
+    let v = this.data[p].to_u32()
+        | (this.data[p + 1u64].to_u32() << 8u32)
+        | (this.data[p + 2u64].to_u32() << 16u32)
+        | (this.data[p + 3u64].to_u32() << 24u32)
+    this.pos = p + 4u64
+    v
+}
+
+pub fn Reader.read_u64_le(mut this: Reader) -> u64 fails { Error } {
+    if this.remaining() < 8u64 { fail Error.Truncated }
+    let p = this.pos
+    let v = 0u64
+    for i in 0u64..8u64 {
+        v = v | (this.data[p + i].to_u64() << (i * 8u64))
+    }
+    this.pos = p + 8u64
+    v
+}
+
+pub fn Reader.read_hash128(mut this: Reader) -> Hash128 fails { Error } {
+    let lo = this.read_u64_le()?
+    let hi = this.read_u64_le()?
+    Hash128 { lo, hi }
+}
+
+pub fn Reader.read_bytes(mut this: Reader) -> Vec<u8> fails { Error } {
+    let n = this.read_u32_le()?.to_u64()
+    if n > MAX_FRAME_PAYLOAD { fail Error.PayloadTooLarge }
+    if this.remaining() < n { fail Error.Truncated }
+    let out = clone_bytes(this.data[this.pos..this.pos + n])
+    this.pos = this.pos + n
+    out
+}
+
+pub fn Reader.read_str(mut this: Reader) -> str fails { Error } {
+    let n = this.read_u32_le()?.to_u64()
+    if n > MAX_FRAME_PAYLOAD { fail Error.PayloadTooLarge }
+    if this.remaining() < n { fail Error.Truncated }
+    let slice = this.data[this.pos..this.pos + n]
+    this.pos = this.pos + n
+    let s = std.text.from_utf8(clone_bytes(slice)) catch { std.Malformed { .. } => fail Error.InvalidUtf8 }
+    s
+}
+
+/// Wraps `payload` in a length-prefixed, CRC32-verified wire frame:
+/// `[MAGIC: 4B][LEN: 4B][CRC32: 4B][PAYLOAD: LEN B]`.
+pub fn encode_frame(payload: [u8]) -> Vec<u8> fails { Error } {
+    if payload.len() > MAX_FRAME_PAYLOAD { fail Error.PayloadTooLarge }
+    let w = Writer.with_capacity(FRAME_HEADER_LEN + payload.len())
+    w.put_u32_le(FRAME_MAGIC)
+    w.put_u32_le(payload.len().to_u32())
+    w.put_u32_le(std.hash.crc32(payload))
+    for i in 0u64..payload.len() { w.buf.push(payload[i]) }
+    w.into_bytes()
+}
+
+/// Result of attempting to decode one complete frame from a streaming TCP buffer.
+pub struct DecodedFrame {
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+/// Attempts to decode one frame from `buf`.
+/// Returns `.None` if more bytes are needed; fails on bad magic, size overflow, or CRC mismatch.
+pub fn try_decode_frame(buf: [u8]) -> Option<DecodedFrame> fails { Error } {
+    if buf.len() < FRAME_HEADER_LEN {
+        return .None
+    }
+    let r = Reader.new(buf)
+    let magic = r.read_u32_le()?
+    if magic != FRAME_MAGIC { fail Error.BadMagic }
+    let plen = r.read_u32_le()?.to_u64()
+    if plen > MAX_FRAME_PAYLOAD { fail Error.PayloadTooLarge }
+    let expected_crc = r.read_u32_le()?
+    let total = FRAME_HEADER_LEN + plen
+    if buf.len() < total {
+        return .None
+    }
+    let payload_slice = buf[FRAME_HEADER_LEN..total]
+    let actual_crc = std.hash.crc32(payload_slice)
+    if actual_crc != expected_crc { fail Error.ChecksumMismatch }
+    .Some(DecodedFrame {
+        payload: clone_bytes(payload_slice),
+        consumed: total,
+    })
+}
+
+/// Clones a byte slice into an owned `Vec<u8>`.
+pub fn clone_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    out
+}
+
+/// Copies UTF-8 bytes of a `str` into an owned `Vec<u8>`.
+pub fn str_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+/// Compares two byte slices for exact equality.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}

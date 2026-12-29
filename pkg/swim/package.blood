@@ -1,0 +1,12 @@
+/// Pure sans-I/O SWIM + HashiCorp Lifeguard cluster membership, failure detection,
+/// and Highest Random Weight (HRW) node placement ring.
+Package {
+    name: "swim"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "wire", caps: [] }
+    ]
+    caps: []
+    test_caps: []
+}

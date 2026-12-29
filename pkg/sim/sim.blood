@@ -1,0 +1,537 @@
+/// Deterministic Simulation Testing (DST) engine & Wing-Gong `cas-register` linearizability checker.
+namespace sim;
+
+/// Deterministic splitmix64/xorshift PRNG for reproducible chaos simulations.
+@derive(Copy)
+pub struct Rng {
+    state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { state: if seed == 0u64 { 0x9e3779b97f4a7c15u64 } else { seed } }
+}
+
+pub fn Rng.next_u64(mut this: Rng) -> u64 {
+    let x = this.state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    this.state = x
+    x
+}
+
+pub fn Rng.range(mut this: Rng, lo: u64, hi_incl: u64) -> u64 {
+    if hi_incl <= lo { return lo }
+    lo + (this.next_u64() % (hi_incl - lo + 1u64))
+}
+
+pub fn Rng.chance(mut this: Rng, pct: u64) -> bool {
+    if pct == 0u64 { return false }
+    if pct >= 100u64 { return true }
+    (this.next_u64() % 100u64) < pct
+}
+
+/// Network fault injection configuration.
+@derive(Copy)
+pub struct NetFaultConfig {
+    pub drop_pct: u64
+    pub dup_pct: u64
+    pub min_delay_ms: u64
+    pub max_delay_ms: u64
+}
+
+pub fn NetFaultConfig.clean() -> NetFaultConfig {
+    NetFaultConfig { drop_pct: 0u64, dup_pct: 0u64, min_delay_ms: 5u64, max_delay_ms: 15u64 }
+}
+
+pub fn NetFaultConfig.lossy() -> NetFaultConfig {
+    NetFaultConfig { drop_pct: 12u64, dup_pct: 5u64, min_delay_ms: 5u64, max_delay_ms: 45u64 }
+}
+
+priv struct InFlightPacket {
+    deliver_ms: u64
+    from: u32
+    to: u32
+    payload: Vec<u8>
+}
+
+/// Simulated persistent WAL disk for one replica (survives crashes and supports bit-flip injection).
+pub struct Disk {
+    pub entries: Vec<vsr.LogEntry>
+    pub corrupt_ops: Vec<u64>
+}
+
+pub fn Disk.new() -> Disk {
+    Disk { entries: [], corrupt_ops: [] }
+}
+
+pub fn Disk.persist(mut this: Disk, entry: vsr.LogEntry) {
+    // Clear any prior corrupt flag for this op once repaired and persisted.
+    let kept_corrupt: Vec<u64> = []
+    for i in 0u64..this.corrupt_ops.len() {
+        if this.corrupt_ops[i] != entry.op {
+            kept_corrupt.push(this.corrupt_ops[i])
+        }
+    }
+    this.corrupt_ops = kept_corrupt
+
+    for i in 0u64..this.entries.len() {
+        if this.entries[i].op == entry.op {
+            this.entries[i] = entry.clone()
+            return
+        }
+    }
+    this.entries.push(entry.clone())
+}
+
+pub fn Disk.corrupt_op(mut this: Disk, op: u64) {
+    for i in 0u64..this.corrupt_ops.len() {
+        if this.corrupt_ops[i] == op { return }
+    }
+    this.corrupt_ops.push(op)
+    let kept: Vec<vsr.LogEntry> = []
+    for i in 0u64..this.entries.len() {
+        if this.entries[i].op != op {
+            kept.push(this.entries[i].clone_entry())
+        }
+    }
+    this.entries = kept
+}
+
+/// Recorded client operation for Wing-Gong / Knossos `cas-register` linearizability checking.
+@derive(Copy, Eq)
+pub enum HistKind {
+    Read
+    Write
+    Cas
+}
+
+pub struct HistoryOp {
+    pub id: u64
+    pub invoke_ms: u64
+    pub finish_ms: u64 // 0 means indeterminate / in-flight (may or may not have linearized)
+    pub kind: HistKind
+    pub expected: Option<u64>
+    pub arg: u64
+    pub ret_ok: bool
+    pub ret_val: Option<u64>
+}
+
+/// Deterministic `N`-node VSR+PAR cluster simulator.
+pub struct Cluster {
+    pub n: u32
+    pub now_ms: u64
+    pub rng: Rng
+    pub net_cfg: NetFaultConfig
+    pub replicas: Vec<vsr.Replica>
+    pub disks: Vec<Disk>
+    pub crashed: Vec<bool>
+    pub replies: Vec<vsr.ClientReply>
+    pub messages_sent: u64
+    pub messages_dropped: u64
+    pub bitflips_injected: u64
+    pub wire_errors: u64
+    priv blocked: Vec<bool> // n * n directed partition matrix
+    priv packets: Vec<InFlightPacket>
+    priv next_nonce: u64
+}
+
+pub fn Cluster.new(n: u32, seed: u64, net_cfg: NetFaultConfig) -> Cluster {
+    let replicas: Vec<vsr.Replica> = Vec.with_capacity(n.to_u64())
+    let disks: Vec<Disk> = Vec.with_capacity(n.to_u64())
+    let crashed: Vec<bool> = Vec.with_capacity(n.to_u64())
+    for i in 0u32..n {
+        replicas.push(vsr.Replica.new(vsr.Config.default(0u32, i, n)))
+        disks.push(Disk.new())
+        crashed.push(false)
+    }
+    let mat_len = n.to_u64() * n.to_u64()
+    let blocked: Vec<bool> = Vec.with_capacity(mat_len)
+    for _ in 0u64..mat_len {
+        blocked.push(false)
+    }
+    Cluster {
+        n,
+        now_ms: 0u64,
+        rng: Rng.new(seed),
+        net_cfg,
+        replicas,
+        disks,
+        crashed,
+        replies: [],
+        messages_sent: 0u64,
+        messages_dropped: 0u64,
+        bitflips_injected: 0u64,
+        wire_errors: 0u64,
+        blocked,
+        packets: [],
+        next_nonce: 100u64,
+    }
+}
+
+/// Isolates node `victim` completely from all other nodes.
+pub fn Cluster.isolate_node(mut this: Cluster, victim: u32) {
+    let n = this.n.to_u64()
+    let v = victim.to_u64()
+    for i in 0u64..n {
+        if i != v {
+            this.blocked[v * n + i] = true
+            this.blocked[i * n + v] = true
+        }
+    }
+}
+
+/// Partitions nodes into two disjoint groups: `[0..split)` and `[split..n)`.
+pub fn Cluster.split_partition(mut this: Cluster, split: u32) {
+    let n = this.n.to_u64()
+    let s = split.to_u64()
+    for i in 0u64..n {
+        for j in 0u64..n {
+            let side_i = i < s
+            let side_j = j < s
+            this.blocked[i * n + j] = side_i != side_j
+        }
+    }
+}
+
+/// Heals all network partitions.
+pub fn Cluster.heal_all(mut this: Cluster) {
+    for i in 0u64..this.blocked.len() {
+        this.blocked[i] = false
+    }
+}
+
+/// Crashes node `idx` (drops volatile memory; keeps `Disk`).
+pub fn Cluster.crash_node(mut this: Cluster, idx: u32) {
+    if idx < this.n {
+        this.crashed[idx.to_u64()] = true
+    }
+}
+
+/// Restarts node `idx` from its `Disk` (entering VSR `.Recovering` mode!).
+pub fn Cluster.restart_node(mut this: Cluster, idx: u32) {
+    if idx >= this.n { return }
+    let i = idx.to_u64()
+    this.crashed[i] = false
+    let nonce = this.next_nonce
+    this.next_nonce = this.next_nonce + 1u64
+    let persisted: Vec<vsr.LogEntry> = []
+    for k in 0u64..this.disks[i].entries.len() {
+        persisted.push(this.disks[i].entries[k].clone_entry())
+    }
+    let cor: Vec<u64> = []
+    for k in 0u64..this.disks[i].corrupt_ops.len() {
+        cor.push(this.disks[i].corrupt_ops[k])
+    }
+    this.replicas[i] = vsr.Replica.from_wal(vsr.Config.default(0u32, idx, this.n), persisted, cor, nonce)
+}
+
+/// Injects a real storage bit-flip corruption at `op` on node `idx` (both on disk and live PAR hook).
+pub fn Cluster.inject_bitflip(mut this: Cluster, idx: u32, op: u64) {
+    if idx >= this.n || op == 0u64 { return }
+    this.bitflips_injected = this.bitflips_injected + 1u64
+    let i = idx.to_u64()
+    this.disks[i].corrupt_op(op)
+    if !this.crashed[i] {
+        let acts = this.replicas[i].mark_corrupt(op)
+        this.process_actions(idx, acts)
+    }
+}
+
+/// Finds a currently active `.Normal` primary (highest view) if one exists.
+pub fn Cluster.find_primary(this: Cluster) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_view = 0u64
+    for i in 0u32..this.n {
+        let idx = i.to_u64()
+        if !this.crashed[idx] && this.replicas[idx].is_primary() {
+            match best {
+                .None => {
+                    best = .Some(i)
+                    best_view = this.replicas[idx].view
+                }
+                .Some(_) => {
+                    if this.replicas[idx].view >= best_view {
+                        best = .Some(i)
+                        best_view = this.replicas[idx].view
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Submits a client request directly to node `target`.
+pub fn Cluster.submit(mut this: Cluster, target: u32, req: vsr.ClientRequest) {
+    if target >= this.n || this.crashed[target.to_u64()] { return }
+    let acts = this.replicas[target.to_u64()].on_client_request(req, this.now_ms)
+    this.process_actions(target, acts)
+}
+
+/// Advances simulation by `dt_ms`, delivering due packets, ticking all live replicas,
+/// and checking VSR safety invariants. Returns `false` if any invariant is ever violated!
+pub fn Cluster.step(mut this: Cluster, dt_ms: u64) -> bool {
+    this.now_ms = this.now_ms + dt_ms
+
+    // 1. Deliver all packets scheduled at <= now_ms.
+    let due: Vec<InFlightPacket> = []
+    let remaining: Vec<InFlightPacket> = []
+    for i in 0u64..this.packets.len() {
+        let pkt = this.packets[i].clone()
+        if pkt.deliver_ms <= this.now_ms {
+            due.push(pkt)
+        } else {
+            remaining.push(pkt)
+        }
+    }
+    this.packets = remaining
+
+    for i in 0u64..due.len() {
+        let pkt = due[i]
+        if pkt.to < this.n && !this.crashed[pkt.to.to_u64()] {
+            let decoded = try { wire.try_decode_frame(pkt.payload)? } catch {
+                wire.Error.Truncated => { this.wire_errors = this.wire_errors + 1u64; .None }
+                wire.Error.BadMagic => { this.wire_errors = this.wire_errors + 1u64; .None }
+                wire.Error.ChecksumMismatch => { this.wire_errors = this.wire_errors + 1u64; .None }
+                wire.Error.PayloadTooLarge => { this.wire_errors = this.wire_errors + 1u64; .None }
+                wire.Error.InvalidTag => { this.wire_errors = this.wire_errors + 1u64; .None }
+                wire.Error.InvalidUtf8 => { this.wire_errors = this.wire_errors + 1u64; .None }
+            }
+            match decoded {
+                .Some(frame) => {
+                    let maybe_msg: Option<vsr.Msg> = try { .Some(vsr.decode_msg(frame.payload)?) } catch {
+                        wire.Error.Truncated => { this.wire_errors = this.wire_errors + 1u64; .None }
+                        wire.Error.BadMagic => { this.wire_errors = this.wire_errors + 1u64; .None }
+                        wire.Error.ChecksumMismatch => { this.wire_errors = this.wire_errors + 1u64; .None }
+                        wire.Error.PayloadTooLarge => { this.wire_errors = this.wire_errors + 1u64; .None }
+                        wire.Error.InvalidTag => { this.wire_errors = this.wire_errors + 1u64; .None }
+                        wire.Error.InvalidUtf8 => { this.wire_errors = this.wire_errors + 1u64; .None }
+                    }
+                    match maybe_msg {
+                        .Some(m) => {
+                            let acts = this.replicas[pkt.to.to_u64()].on_message(m, this.now_ms)
+                            this.process_actions(pkt.to, acts)
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // 2. Tick all live replicas.
+    for i in 0u32..this.n {
+        if !this.crashed[i.to_u64()] {
+            let acts = this.replicas[i.to_u64()].tick(this.now_ms)
+            this.process_actions(i, acts)
+        }
+    }
+
+    // 3. Assert VSR & PAR safety invariants at EVERY step.
+    this.check_invariants()
+}
+
+/// Runs `steps` steps of `dt_ms` each, returning false immediately on any safety invariant violation.
+pub fn Cluster.run_for(mut this: Cluster, steps: u64, dt_ms: u64) -> bool {
+    for _ in 0u64..steps {
+        if !this.step(dt_ms) { return false }
+    }
+    true
+}
+
+/// Verifies core VSR + PAR safety invariants across all live replicas:
+/// 1. Agreement: no two replicas hold different checksums at the same committed op.
+/// 2. State machine equivalence: replicas at equal `last_applied` have identical BLAKE3 state digests.
+/// 3. Monotonicity: `last_applied <= commit_num`.
+pub fn Cluster.check_invariants(this: Cluster) -> bool {
+    for i in 0u32..this.n {
+        let ri = this.replicas[i.to_u64()]
+        if this.crashed[i.to_u64()] { continue }
+        if ri.last_applied > ri.commit_num {
+            return false
+        }
+        for j in (i + 1u32)..this.n {
+            if this.crashed[j.to_u64()] { continue }
+            let rj = this.replicas[j.to_u64()]
+            // Agreement on every op committed by BOTH replicas.
+            let min_c = if ri.commit_num < rj.commit_num { ri.commit_num } else { rj.commit_num }
+            for op in 1u64..(min_c + 1u64) {
+                match ri.checksum_at(op) {
+                    .Some(hi) => match rj.checksum_at(op) {
+                        .Some(hj) => {
+                            if hi != hj { return false }
+                        }
+                        .None => {}
+                    }
+                    .None => {}
+                }
+            }
+            // Equal last_applied => identical BLAKE3 state machine digest!
+            if ri.last_applied == rj.last_applied && ri.last_applied > 0u64 {
+                if ri.store.digest() != rj.store.digest() {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Pops all newly received client replies for `(client_id, request_num)`.
+pub fn Cluster.find_reply(this: Cluster, client_id: u64, request_num: u64) -> Option<vsr.ClientReply> {
+    for i in 0u64..this.replies.len() {
+        let rep = this.replies[i]
+        if rep.client_id == client_id && rep.request_num == request_num {
+            return .Some(vsr.ClientReply {
+                client_id: rep.client_id,
+                request_num: rep.request_num,
+                view: rep.view,
+                op: rep.op,
+                reply: rep.reply.clone_reply(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn Cluster.process_actions(mut this: Cluster, from: u32, actions: Vec<vsr.Action>) {
+    let n = this.n.to_u64()
+    for i in 0u64..actions.len() {
+        match actions[i] {
+            .PersistEntry { entry } => {
+                this.disks[from.to_u64()].persist(entry)
+            }
+            .ReplyClient { reply } => {
+                this.replies.push(reply.clone())
+            }
+            .Send { to, msg } => {
+                this.messages_sent = this.messages_sent + 1u64
+                if to >= this.n { continue }
+                if this.blocked[from.to_u64() * n + to.to_u64()] {
+                    this.messages_dropped = this.messages_dropped + 1u64
+                    continue
+                }
+                if this.rng.chance(this.net_cfg.drop_pct) {
+                    this.messages_dropped = this.messages_dropped + 1u64
+                    continue
+                }
+                let raw = vsr.encode_msg(msg)
+                let framed = try { wire.encode_frame(raw)? } catch {
+                    wire.Error.PayloadTooLarge => { this.wire_errors = this.wire_errors + 1u64; continue }
+                    wire.Error.Truncated => { this.wire_errors = this.wire_errors + 1u64; continue }
+                    wire.Error.BadMagic => { this.wire_errors = this.wire_errors + 1u64; continue }
+                    wire.Error.ChecksumMismatch => { this.wire_errors = this.wire_errors + 1u64; continue }
+                    wire.Error.InvalidTag => { this.wire_errors = this.wire_errors + 1u64; continue }
+                    wire.Error.InvalidUtf8 => { this.wire_errors = this.wire_errors + 1u64; continue }
+                }
+                let delay = this.rng.range(this.net_cfg.min_delay_ms, this.net_cfg.max_delay_ms)
+                this.packets.push(InFlightPacket {
+                    deliver_ms: this.now_ms + delay,
+                    from,
+                    to,
+                    payload: wire.clone_bytes(framed),
+                })
+                if this.rng.chance(this.net_cfg.dup_pct) {
+                    let delay2 = this.rng.range(this.net_cfg.min_delay_ms, this.net_cfg.max_delay_ms)
+                    this.packets.push(InFlightPacket {
+                        deliver_ms: this.now_ms + delay2,
+                        from,
+                        to,
+                        payload: framed,
+                    })
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wing-Gong / Knossos Exact Linearizability Checker for `cas-register`
+// ---------------------------------------------------------------------------
+
+/// Verifies whether a concurrent history of `Read`/`Write`/`Cas` operations on a single
+/// register (initial value `.None`) is strictly linearizable.
+///
+/// Respects real-time ordering: if `a.finish_ms > 0 && a.finish_ms < b.invoke_ms`, `a` must
+/// linearize before `b`. Indeterminate operations (`finish_ms == 0`) may either take effect
+/// once or not at all (matching Jepsen/Knossos `:info` semantics).
+pub fn check_cas_linearizable(history: Vec<HistoryOp>) -> bool {
+    let n = history.len()
+    if n == 0u64 { return true }
+    let used: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0u64..n { used.push(false) }
+    let budget = 200_000u64
+    linearize_dfs(history, mut used, .None, mut budget)
+}
+
+priv fn linearize_dfs(
+    history: Vec<HistoryOp>,
+    mut used: Vec<bool>,
+    state: Option<u64>,
+    mut budget: u64,
+) -> bool {
+    if budget == 0u64 { return false }
+    budget = budget - 1u64
+
+    // Check if all completed ops (finish_ms > 0) have been linearized.
+    let min_finish = 0xffffffffffffffffu64
+    let any_completed_left = false
+    for i in 0u64..history.len() {
+        if !used[i] && history[i].finish_ms > 0u64 {
+            any_completed_left = true
+            if history[i].finish_ms < min_finish {
+                min_finish = history[i].finish_ms
+            }
+        }
+    }
+    if !any_completed_left {
+        return true
+    }
+
+    // Minimal-element rule: next op to linearize must have `invoke_ms <= min_finish` of all
+    // remaining completed ops (otherwise it started strictly after a remaining op finished!).
+    for i in 0u64..history.len() {
+        if used[i] { continue }
+        let op = history[i]
+        if op.invoke_ms > min_finish { continue }
+        match step_cas_model(state, op) {
+            .Some(next_state) => {
+                used[i] = true
+                if linearize_dfs(history, mut used, next_state, mut budget) {
+                    return true
+                }
+                used[i] = false
+            }
+            .None => {}
+        }
+    }
+    false
+}
+
+priv fn step_cas_model(state: Option<u64>, op: HistoryOp) -> Option<Option<u64>> {
+    match op.kind {
+        .Read => {
+            if op.finish_ms == 0u64 || state == op.ret_val {
+                .Some(state)
+            } else {
+                .None
+            }
+        }
+        .Write => {
+            .Some(.Some(op.arg))
+        }
+        .Cas => {
+            let matches = state == op.expected
+            if op.finish_ms == 0u64 {
+                // Indeterminate CAS: if it linearized, it transitions if matching.
+                if matches { .Some(.Some(op.arg)) } else { .Some(state) }
+            } else if op.ret_ok {
+                if matches { .Some(.Some(op.arg)) } else { .None }
+            } else {
+                if !matches { .Some(state) } else { .None }
+            }
+        }
+    }
+}

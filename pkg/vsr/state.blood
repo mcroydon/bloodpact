@@ -1,0 +1,283 @@
+/// Deterministic KV/CAS state machine replicated by `bloodpact` VSR + PAR.
+///
+/// Supports `Get`, `Put`, `Delete`, `Cas` (atomic compare-and-swap for Jepsen `cas-register`
+/// and S3 `If-None-Match: *`), deterministic snapshots, and BLAKE3 state digests.
+namespace vsr;
+
+/// Replicated state-machine command.
+pub enum Command {
+    Noop
+    Get { key: str }
+    Put { key: str, value: Vec<u8> }
+    Delete { key: str }
+    Cas { key: str, expected: Option<Vec<u8>>, value: Vec<u8> }
+}
+
+/// Deterministic reply produced by applying a `Command`.
+pub enum Reply {
+    Ok
+    Value { value: Option<Vec<u8>> }
+    CasResult { swapped: bool, current: Option<Vec<u8>> }
+    NotLeader { leader_hint: u32 }
+    Busy
+}
+
+pub fn Command.is_read_only(this: Command) -> bool {
+    match this {
+        .Get { .. } => true
+        _ => false
+    }
+}
+
+pub fn Command.clone_cmd(this: Command) -> Command {
+    match this {
+        .Noop => .Noop
+        .Get { key } => .Get { key: key.clone() }
+        .Put { key, value } => .Put { key: key.clone(), value: wire.clone_bytes(value) }
+        .Delete { key } => .Delete { key: key.clone() }
+        .Cas { key, expected, value } => {
+            let exp_c: Option<Vec<u8>> = match expected {
+                .Some(b) => .Some(wire.clone_bytes(b))
+                .None => .None
+            }
+            .Cas { key: key.clone(), expected: exp_c, value: wire.clone_bytes(value) }
+        }
+    }
+}
+
+pub fn Reply.clone_reply(this: Reply) -> Reply {
+    match this {
+        .Ok => .Ok
+        .Value { value } => {
+            let v: Option<Vec<u8>> = match value {
+                .Some(b) => .Some(wire.clone_bytes(b))
+                .None => .None
+            }
+            .Value { value: v }
+        }
+        .CasResult { swapped, current } => {
+            let c: Option<Vec<u8>> = match current {
+                .Some(b) => .Some(wire.clone_bytes(b))
+                .None => .None
+            }
+            .CasResult { swapped, current: c }
+        }
+        .NotLeader { leader_hint } => .NotLeader { leader_hint }
+        .Busy => .Busy
+    }
+}
+
+pub fn encode_command(mut w: wire.Writer, cmd: Command) {
+    match cmd {
+        .Noop => w.put_u8(0u8)
+        .Get { key } => {
+            w.put_u8(1u8)
+            w.put_str(key)
+        }
+        .Put { key, value } => {
+            w.put_u8(2u8)
+            w.put_str(key)
+            w.put_bytes(value)
+        }
+        .Delete { key } => {
+            w.put_u8(3u8)
+            w.put_str(key)
+        }
+        .Cas { key, expected, value } => {
+            w.put_u8(4u8)
+            w.put_str(key)
+            match expected {
+                .Some(b) => {
+                    w.put_bool(true)
+                    w.put_bytes(b)
+                }
+                .None => w.put_bool(false)
+            }
+            w.put_bytes(value)
+        }
+    }
+}
+
+pub fn decode_command(mut r: wire.Reader) -> Command fails { wire.Error } {
+    let tag = r.read_u8()?
+    if tag == 0u8 {
+        .Noop
+    } else if tag == 1u8 {
+        let key = r.read_str()?
+        .Get { key }
+    } else if tag == 2u8 {
+        let key = r.read_str()?
+        let value = r.read_bytes()?
+        .Put { key, value }
+    } else if tag == 3u8 {
+        let key = r.read_str()?
+        .Delete { key }
+    } else if tag == 4u8 {
+        let key = r.read_str()?
+        let has_exp = r.read_bool()?
+        let expected: Option<Vec<u8>> = if has_exp { .Some(r.read_bytes()?) } else { .None }
+        let value = r.read_bytes()?
+        .Cas { key, expected, value }
+    } else {
+        fail wire.Error.InvalidTag
+    }
+}
+
+pub struct KvPair {
+    pub key: str
+    pub value: Vec<u8>
+}
+
+/// Deterministic sorted key-value store (guaranteed identical byte snapshots & BLAKE3 digests
+/// across all replicas regardless of insertion order).
+pub struct KvStore {
+    pub entries: Vec<KvPair>
+}
+
+pub fn KvStore.new() -> KvStore {
+    KvStore { entries: [] }
+}
+
+pub fn KvStore.get(this: KvStore, key: str) -> Option<Vec<u8>> {
+    for i in 0u64..this.entries.len() {
+        if this.entries[i].key == key {
+            return .Some(wire.clone_bytes(this.entries[i].value))
+        }
+    }
+    .None
+}
+
+pub fn KvStore.put(mut this: KvStore, key: str, value: Vec<u8>) {
+    for i in 0u64..this.entries.len() {
+        if this.entries[i].key == key {
+            this.entries[i].value = wire.clone_bytes(value)
+            return
+        }
+    }
+    // Insert keeping sorted order by key for deterministic digests and prefix scans.
+    let insert_at = this.entries.len()
+    for i in 0u64..this.entries.len() {
+        if key < this.entries[i].key {
+            insert_at = i
+            break
+        }
+    }
+    this.entries.push(KvPair { key: key.clone(), value: wire.clone_bytes(value) })
+    let cur = this.entries.len() - 1u64
+    while cur > insert_at {
+        let prev = cur - 1u64
+        let tmp_k = this.entries[prev].key.clone()
+        let tmp_v = wire.clone_bytes(this.entries[prev].value)
+        this.entries[prev].key = this.entries[cur].key.clone()
+        this.entries[prev].value = wire.clone_bytes(this.entries[cur].value)
+        this.entries[cur].key = tmp_k
+        this.entries[cur].value = tmp_v
+        cur = prev
+    }
+}
+
+pub fn KvStore.delete(mut this: KvStore, key: str) {
+    let found: Option<u64> = .None
+    for i in 0u64..this.entries.len() {
+        if this.entries[i].key == key {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(idx) => {
+            let next: Vec<KvPair> = Vec.with_capacity(this.entries.len() - 1u64)
+            for i in 0u64..this.entries.len() {
+                if i != idx {
+                    next.push(KvPair {
+                        key: this.entries[i].key.clone(),
+                        value: wire.clone_bytes(this.entries[i].value),
+                    })
+                }
+            }
+            this.entries = next
+        }
+        .None => {}
+    }
+}
+
+pub fn KvStore.apply(mut this: KvStore, cmd: Command) -> Reply {
+    match cmd {
+        .Noop => .Ok
+        .Get { key } => .Value { value: this.get(key) }
+        .Put { key, value } => {
+            this.put(key, value)
+            .Ok
+        }
+        .Delete { key } => {
+            this.delete(key)
+            .Ok
+        }
+        .Cas { key, expected, value } => {
+            let cur = this.get(key)
+            let matches = match expected {
+                .None => match cur {
+                    .None => true
+                    .Some(_) => false
+                }
+                .Some(exp_b) => match cur {
+                    .Some(cur_b) => cur_b == exp_b
+                    .None => false
+                }
+            }
+            if matches {
+                this.put(key, wire.clone_bytes(value))
+                .CasResult { swapped: true, current: .Some(wire.clone_bytes(value)) }
+            } else {
+                .CasResult { swapped: false, current: cur }
+            }
+        }
+    }
+}
+
+/// Lists all entries whose key begins with `prefix` (in sorted order, ready for `b4` ListObjectsV2).
+pub fn KvStore.list_prefix(this: KvStore, prefix: str, limit: u64) -> Vec<KvPair> {
+    let out: Vec<KvPair> = []
+    for i in 0u64..this.entries.len() {
+        if this.entries[i].key.starts_with(prefix) {
+            out.push(KvPair {
+                key: this.entries[i].key.clone(),
+                value: wire.clone_bytes(this.entries[i].value),
+            })
+            if limit > 0u64 && out.len() >= limit {
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Deterministic binary snapshot of the entire store.
+pub fn KvStore.snapshot_bytes(this: KvStore) -> Vec<u8> {
+    let w = wire.Writer.new()
+    w.put_u32_le(this.entries.len().to_u32())
+    for i in 0u64..this.entries.len() {
+        w.put_str(this.entries[i].key)
+        w.put_bytes(this.entries[i].value)
+    }
+    w.into_bytes()
+}
+
+/// Restores a store from a binary snapshot produced by `snapshot_bytes()`.
+pub fn KvStore.restore_snapshot(data: [u8]) -> KvStore fails { wire.Error } {
+    let r = wire.Reader.new(data)
+    let count = r.read_u32_le()?.to_u64()
+    let entries: Vec<KvPair> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let key = r.read_str()?
+        let value = r.read_bytes()?
+        entries.push(KvPair { key, value })
+    }
+    KvStore { entries }
+}
+
+/// Deterministic BLAKE3-128 digest of the state machine for cross-replica invariant checks.
+pub fn KvStore.digest(this: KvStore) -> wire.Hash128 {
+    let snap = this.snapshot_bytes()
+    wire.blake3_128(snap)
+}

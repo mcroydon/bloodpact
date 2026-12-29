@@ -1,0 +1,177 @@
+/// Checksummed, hash-chained on-disk Write-Ahead Log (WAL) for VSR + PAR (`caps: [.Fs]`).
+///
+/// Record format:
+///   [MAGIC: 4B "BPWL"][OP: 8B LE][LEN: 4B LE][CRC32: 4B LE][VSR_LOG_ENTRY: LEN B]
+///
+/// On load:
+/// - Intact records (magic + CRC32 + entry BLAKE3-128 checksum valid) are returned in `entries`.
+/// - Bit-flipped records (CRC32 mismatch or BLAKE3 mismatch with valid header framing) are
+///   recorded in `corrupt_ops` so `vsr.Replica.from_wal` triggers PAR repair from healthy peers!
+/// - Truncated trailing bytes (simulated power-loss torn write) stop scanning cleanly without trapping.
+namespace wal;
+
+pub const WAL_MAGIC: u32 = 0x4c575042u32 // "BPWL" little-endian
+pub const WAL_RECORD_HDR: u64 = 20u64
+pub const MAX_WAL_RECORD: u64 = 8_388_608u64 // 8 MiB
+
+/// Result of scanning a persisted WAL file.
+pub struct LoadResult {
+    pub entries: Vec<vsr.LogEntry>
+    pub corrupt_ops: Vec<u64>
+    pub truncated_tail_bytes: u64
+}
+
+/// Encodes one VSR `LogEntry` into a self-verifying WAL record.
+pub fn encode_record(entry: vsr.LogEntry) -> Vec<u8> {
+    let payload_w = wire.Writer.new()
+    vsr.encode_log_entry(mut payload_w, entry)
+    let payload = payload_w.into_bytes()
+    let crc = std.hash.crc32(payload)
+    let w = wire.Writer.with_capacity(WAL_RECORD_HDR + payload.len())
+    w.put_u32_le(WAL_MAGIC)
+    w.put_u64_le(entry.op)
+    w.put_u32_le(payload.len().to_u32())
+    w.put_u32_le(crc)
+    for i in 0u64..payload.len() {
+        w.put_u8(payload[i])
+    }
+    w.into_bytes()
+}
+
+/// Parses raw WAL bytes, explicitly surfacing corrupted records in `corrupt_ops` for PAR.
+pub fn scan_bytes(raw: [u8]) -> LoadResult {
+    let entries: Vec<vsr.LogEntry> = []
+    let corrupt_ops: Vec<u64> = []
+    let off = 0u64
+    let n = raw.len()
+    let trunc_bytes = 0u64
+
+    while off < n {
+        if n - off < WAL_RECORD_HDR {
+            trunc_bytes = n - off
+            break
+        }
+        let hr = wire.Reader.new(raw[off..off + WAL_RECORD_HDR])
+        let magic = try { hr.read_u32_le()? } catch { wire.Error.Truncated => 0u32, wire.Error.BadMagic => 0u32, wire.Error.ChecksumMismatch => 0u32, wire.Error.PayloadTooLarge => 0u32, wire.Error.InvalidTag => 0u32, wire.Error.InvalidUtf8 => 0u32 }
+        if magic != WAL_MAGIC {
+            // Unframed corruption at header boundary: cannot know op safely; stop scan.
+            trunc_bytes = n - off
+            break
+        }
+        let op = try { hr.read_u64_le()? } catch { wire.Error.Truncated => 0u64, wire.Error.BadMagic => 0u64, wire.Error.ChecksumMismatch => 0u64, wire.Error.PayloadTooLarge => 0u64, wire.Error.InvalidTag => 0u64, wire.Error.InvalidUtf8 => 0u64 }
+        let plen = (try { hr.read_u32_le()? } catch { wire.Error.Truncated => 0u32, wire.Error.BadMagic => 0u32, wire.Error.ChecksumMismatch => 0u32, wire.Error.PayloadTooLarge => 0u32, wire.Error.InvalidTag => 0u32, wire.Error.InvalidUtf8 => 0u32 }).to_u64()
+        let expected_crc = try { hr.read_u32_le()? } catch { wire.Error.Truncated => 0u32, wire.Error.BadMagic => 0u32, wire.Error.ChecksumMismatch => 0u32, wire.Error.PayloadTooLarge => 0u32, wire.Error.InvalidTag => 0u32, wire.Error.InvalidUtf8 => 0u32 }
+        if plen > MAX_WAL_RECORD || n - (off + WAL_RECORD_HDR) < plen {
+            trunc_bytes = n - off
+            if op > 0u64 {
+                push_unique_u64(mut corrupt_ops, op)
+            }
+            break
+        }
+        let body = raw[off + WAL_RECORD_HDR..off + WAL_RECORD_HDR + plen]
+        let actual_crc = std.hash.crc32(body)
+        off = off + WAL_RECORD_HDR + plen
+
+        if actual_crc != expected_crc {
+            if op > 0u64 {
+                push_unique_u64(mut corrupt_ops, op)
+            }
+            continue
+        }
+
+        let br = wire.Reader.new(body)
+        let decoded: Option<vsr.LogEntry> = try { .Some(vsr.decode_log_entry(mut br)?) } catch {
+            wire.Error.Truncated => .None
+            wire.Error.BadMagic => .None
+            wire.Error.ChecksumMismatch => .None
+            wire.Error.PayloadTooLarge => .None
+            wire.Error.InvalidTag => .None
+            wire.Error.InvalidUtf8 => .None
+        }
+        match decoded {
+            .Some(ent) => {
+                if ent.op == op && ent.verify_checksum() {
+                    // Replace earlier entry if this is a newer PAR repair or view-change rewrite.
+                    upsert_entry(mut entries, ent)
+                    remove_u64(mut corrupt_ops, op)
+                } else if op > 0u64 {
+                    push_unique_u64(mut corrupt_ops, op)
+                }
+            }
+            .None => {
+                if op > 0u64 {
+                    push_unique_u64(mut corrupt_ops, op)
+                }
+            }
+        }
+    }
+
+    LoadResult { entries, corrupt_ops, truncated_tail_bytes: trunc_bytes }
+}
+
+/// Ensures `dir` exists (ignoring `AlreadyExists`) and returns the shard WAL path.
+pub fn shard_wal_path(data_dir: str, shard_id: u32) -> str {
+    "${data_dir}/shard_${shard_id}.wal"
+}
+
+/// Ensures `data_dir` exists on disk.
+pub fn ensure_dir(data_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = try { std.sys.Fs.create_dir(data_dir)?; true } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .Exists {
+                true
+            } else {
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+}
+
+/// Reads and scans a WAL file from disk. Returns an empty `LoadResult` if the file does not exist yet.
+pub fn load_file(path: str) -> LoadResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, path: ep } => {
+            if kind == .NotFound {
+                return LoadResult { entries: [], corrupt_ops: [], truncated_tail_bytes: 0u64 }
+            }
+            fail std.sys.IoError { kind, path: ep }
+        }
+    }
+    scan_bytes(raw)
+}
+
+/// Appends one checksummed WAL record and optionally issues `fdatasync`/`F_BARRIERFSYNC`.
+pub fn append_entry(path: str, entry: vsr.LogEntry, sync_disk: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rec = encode_record(entry)
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, rec)?
+    if sync_disk {
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+}
+
+priv fn upsert_entry(mut entries: Vec<vsr.LogEntry>, ent: vsr.LogEntry) {
+    for i in 0u64..entries.len() {
+        if entries[i].op == ent.op {
+            entries[i] = ent.clone()
+            return
+        }
+    }
+    entries.push(ent.clone())
+}
+
+priv fn push_unique_u64(mut xs: Vec<u64>, v: u64) {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return }
+    }
+    xs.push(v)
+}
+
+priv fn remove_u64(mut xs: Vec<u64>, v: u64) {
+    let kept: Vec<u64> = []
+    for i in 0u64..xs.len() {
+        if xs[i] != v { kept.push(xs[i]) }
+    }
+    xs = kept
+}

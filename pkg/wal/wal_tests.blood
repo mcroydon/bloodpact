@@ -1,0 +1,39 @@
+namespace wal;
+
+test "wal: encode, scan, real bit-flip detection, and PAR repair override" {
+    let e1 = vsr.LogEntry.new(1u64, 0u64, wire.HASH_ZERO, 1u64, 1u64, .Put { key: "a", value: wire.str_bytes("1") })
+    let e2 = vsr.LogEntry.new(2u64, 0u64, e1.checksum, 1u64, 2u64, .Put { key: "b", value: wire.str_bytes("2") })
+    let r1 = encode_record(e1)
+    let r2 = encode_record(e2)
+
+    let stream: Vec<u8> = Vec.with_capacity(r1.len() + r2.len())
+    for i in 0u64..r1.len() { stream.push(r1[i]) }
+    let r2_start = stream.len()
+    for i in 0u64..r2.len() { stream.push(r2[i]) }
+
+    // 1. Clean scan recovers both entries with zero corrupt ops.
+    let clean = scan_bytes(stream)
+    assert(clean.entries.len() == 2u64)
+    assert(clean.corrupt_ops.is_empty())
+
+    // 2. Flip a byte inside record 2's payload -> surfaces op 2 in corrupt_ops without crashing!
+    let bad_stream = wire.clone_bytes(stream)
+    let flip_at = r2_start + WAL_RECORD_HDR + 2u64
+    bad_stream[flip_at] = bad_stream[flip_at] ^ 0x80u8
+    let damaged = scan_bytes(bad_stream)
+    assert(damaged.entries.len() == 1u64)
+    assert(damaged.corrupt_ops.len() == 1u64)
+    assert(damaged.corrupt_ops[0] == 2u64)
+
+    // 3. Appending a PAR-repaired record 2 later clears op 2 from corrupt_ops!
+    for i in 0u64..r2.len() { bad_stream.push(r2[i]) }
+    let healed = scan_bytes(bad_stream)
+    assert(healed.entries.len() == 2u64)
+    assert(healed.corrupt_ops.is_empty())
+
+    // 4. Truncated tail bytes do not trap and report truncated_tail_bytes.
+    for i in 0u64..7u64 { bad_stream.push(r1[i]) }
+    let torn = scan_bytes(bad_stream)
+    assert(torn.entries.len() == 2u64)
+    assert(torn.truncated_tail_bytes == 7u64)
+}

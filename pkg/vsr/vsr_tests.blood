@@ -1,0 +1,92 @@
+namespace vsr;
+
+test "vsr: single-node immediate commit, CAS, and snapshot digest" {
+    let r = Replica.new(Config.default(0u32, 0u32, 1u32))
+    assert(r.is_primary())
+    assert(r.has_valid_read_lease(10u64))
+
+    let a1 = r.on_client_request(ClientRequest {
+        client_id: 1u64,
+        request_num: 1u64,
+        cmd: .Put { key: "k1", value: wire.str_bytes("v1") },
+    }, 10u64)
+    assert(r.commit_num == 1u64)
+    assert(r.last_applied == 1u64)
+    assert(a1.len() >= 2u64)
+
+    // CAS expecting "v1" succeeds; CAS expecting "wrong" fails without mutating.
+    let _ = r.on_client_request(ClientRequest {
+        client_id: 1u64,
+        request_num: 2u64,
+        cmd: .Cas { key: "k1", expected: .Some(wire.str_bytes("v1")), value: wire.str_bytes("v2") },
+    }, 20u64)
+    assert(r.store.get("k1") == .Some(wire.str_bytes("v2")))
+
+    let _ = r.on_client_request(ClientRequest {
+        client_id: 1u64,
+        request_num: 3u64,
+        cmd: .Cas { key: "k1", expected: .Some(wire.str_bytes("wrong")), value: wire.str_bytes("v3") },
+    }, 30u64)
+    assert(r.store.get("k1") == .Some(wire.str_bytes("v2")))
+
+    // Snapshot round-trip preserves exact BLAKE3 digest.
+    let snap = r.store.snapshot_bytes()
+    let restored = KvStore.restore_snapshot(snap)?
+    assert(restored.digest() == r.store.digest())
+}
+
+test "vsr: client session deduplication prevents double CAS execution" {
+    let r = Replica.new(Config.default(0u32, 0u32, 1u32))
+    let req = ClientRequest {
+        client_id: 7u64,
+        request_num: 1u64,
+        cmd: .Cas { key: "lock", expected: .None, value: wire.str_bytes("owner-A") },
+    }
+    let a1 = r.on_client_request(req, 10u64)
+    let swapped1 = false
+    for i in 0u64..a1.len() {
+        match a1[i] {
+            .ReplyClient { reply } => match reply.reply {
+                .CasResult { swapped, .. } => swapped1 = swapped
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    assert(swapped1)
+
+    // Retry of the exact same (client_id=7, request_num=1) returns cached swapped=true without appending op 2!
+    let a2 = r.on_client_request(ClientRequest {
+        client_id: 7u64,
+        request_num: 1u64,
+        cmd: .Cas { key: "lock", expected: .None, value: wire.str_bytes("owner-A") },
+    }, 20u64)
+    assert(r.op_num == 1u64)
+    let swapped2 = false
+    for i in 0u64..a2.len() {
+        match a2[i] {
+            .ReplyClient { reply } => match reply.reply {
+                .CasResult { swapped, .. } => swapped2 = swapped
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    assert(swapped2)
+}
+
+test "vsr: wire encode/decode round-trip for Prepare and StartView" {
+    let ent = LogEntry.new(1u64, 0u64, wire.HASH_ZERO, 9u64, 1u64, .Put { key: "obj/1", value: wire.str_bytes("etag-abc") })
+    assert(ent.verify_checksum())
+    let raw = encode_msg(.Prepare { shard_id: 3u32, view: 0u64, commit_num: 0u64, from: 0u32, entry: ent })
+    let dec = decode_msg(raw)?
+    match dec {
+        .Prepare { shard_id, view, entry, .. } => {
+            assert(shard_id == 3u32)
+            assert(view == 0u64)
+            assert(entry.verify_checksum())
+            assert(entry.op == 1u64)
+        }
+        _ => assert(false)
+    }
+}

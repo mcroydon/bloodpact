@@ -1,0 +1,97 @@
+namespace wire;
+
+test "wire: round-trip primitives and frame checksum" {
+    let w = Writer.new()
+    w.put_u8(0x7fu8)
+    w.put_bool(true)
+    w.put_u16_le(0xbeefu16)
+    w.put_u32_le(0x12345678u32)
+    w.put_u64_le(0x0102030405060708u64)
+    let h = blake3_128(str_bytes("bloodpact"))
+    assert(!h.is_zero())
+    assert(h.to_hex().len() == 32u64)
+    w.put_hash128(h)
+    w.put_str("quorum-ok")
+    w.put_bytes(str_bytes("payload"))
+
+    let framed = encode_frame(w.as_bytes())?
+    let .Some(dec) = try_decode_frame(framed)? else {
+        assert(false)
+        return
+    }
+    assert(dec.consumed == framed.len())
+
+    let r = Reader.new(dec.payload)
+    assert(r.read_u8()? == 0x7fu8)
+    assert(r.read_bool()? == true)
+    assert(r.read_u16_le()? == 0xbeefu16)
+    assert(r.read_u32_le()? == 0x12345678u32)
+    assert(r.read_u64_le()? == 0x0102030405060708u64)
+    let h2 = r.read_hash128()?
+    assert(h2 == h)
+    assert(r.read_str()? == "quorum-ok")
+    let b2 = r.read_bytes()?
+    assert(bytes_eq(b2, str_bytes("payload")))
+    assert(r.remaining() == 0u64)
+}
+
+test "wire: bit-flip in framed payload rejected with ChecksumMismatch" {
+    let framed = encode_frame(str_bytes("consensus-entry"))?
+    let raw: Vec<u8> = clone_bytes(framed)
+    let idx = raw.len() - 1u64
+    raw[idx] = raw[idx] ^ 0x01u8
+    let got_mismatch = false
+    let _ = try { try_decode_frame(raw)? } catch {
+        Error.ChecksumMismatch => { got_mismatch = true; .None }
+        Error.Truncated => .None
+        Error.BadMagic => .None
+        Error.PayloadTooLarge => .None
+        Error.InvalidTag => .None
+        Error.InvalidUtf8 => .None
+    }
+    assert(got_mismatch)
+}
+
+test "wire: hash chain changes when parent or payload changes" {
+    let h1 = blake3_128_chained(HASH_ZERO, str_bytes("op1"))
+    let h2 = blake3_128_chained(h1, str_bytes("op2"))
+    let h2_alt = blake3_128_chained(HASH_ZERO, str_bytes("op2"))
+    assert(h1 != HASH_ZERO)
+    assert(h2 != h2_alt)
+}
+
+test "wire.fuzz: arbitrary bytes never trap try_decode_frame or Reader" {
+    let st = 0x5749524512345678u64
+    let errors_seen = 0u64
+    for _ in 0u64..256u64 {
+        st = st ^ (st << 13u64)
+        st = st ^ (st >> 7u64)
+        st = st ^ (st << 17u64)
+        let n = st % 128u64
+        let raw: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            st = st ^ (st << 13u64)
+            st = st ^ (st >> 7u64)
+            st = st ^ (st << 17u64)
+            raw.push((st & 0xffu64).to_u8())
+        }
+        let _ = try { try_decode_frame(raw)? } catch {
+            Error.Truncated => { errors_seen = errors_seen + 1u64; .None }
+            Error.BadMagic => { errors_seen = errors_seen + 1u64; .None }
+            Error.ChecksumMismatch => { errors_seen = errors_seen + 1u64; .None }
+            Error.PayloadTooLarge => { errors_seen = errors_seen + 1u64; .None }
+            Error.InvalidTag => { errors_seen = errors_seen + 1u64; .None }
+            Error.InvalidUtf8 => { errors_seen = errors_seen + 1u64; .None }
+        }
+        let r = Reader.new(raw)
+        let _ = try { r.read_u64_le()? } catch {
+            Error.Truncated => { errors_seen = errors_seen + 1u64; 0u64 }
+            Error.BadMagic => 0u64
+            Error.ChecksumMismatch => 0u64
+            Error.PayloadTooLarge => 0u64
+            Error.InvalidTag => 0u64
+            Error.InvalidUtf8 => 0u64
+        }
+    }
+    assert(errors_seen > 0u64)
+}

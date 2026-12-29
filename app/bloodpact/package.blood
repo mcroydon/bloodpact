@@ -1,0 +1,13 @@
+/// `bloodpact` CLI & cluster node binary.
+Package {
+    name: "bloodpact"
+    version: "0.1.0"
+    src: "."
+    entry: "bloodpact.main"
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "node", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+}

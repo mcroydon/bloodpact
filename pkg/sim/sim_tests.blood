@@ -1,0 +1,295 @@
+namespace sim;
+
+priv fn encode_u64_val(v: u64) -> Vec<u8> {
+    wire.str_bytes("${v}")
+}
+
+priv fn parse_u64_opt(b: Option<Vec<u8>>) -> Option<u64> {
+    match b {
+        .None => .None
+        .Some(raw) => {
+            let s = std.text.from_utf8_lossy(raw)
+            let bytes = std.bytes.of_str(s)
+            if bytes.is_empty() { return .None }
+            let acc = 0u64
+            for i in 0u64..bytes.len() {
+                let c = bytes[i]
+                if c < 48u8 || c > 57u8 { return .None }
+                acc = acc * 10u64 + (c - 48u8).to_u64()
+            }
+            .Some(acc)
+        }
+    }
+}
+
+test "sim: Wing-Gong linearizability checker accepts valid concurrent history and rejects stale read" {
+    // Valid concurrent history: Write(1) [0..20], Read()->1 [5..15], Cas(1->2)->ok [18..30], Read()->2 [31..40]
+    let good: Vec<HistoryOp> = [
+        HistoryOp { id: 1u64, invoke_ms: 0u64, finish_ms: 20u64, kind: .Write, expected: .None, arg: 1u64, ret_ok: true, ret_val: .None },
+        HistoryOp { id: 2u64, invoke_ms: 5u64, finish_ms: 15u64, kind: .Read, expected: .None, arg: 0u64, ret_ok: true, ret_val: .Some(1u64) },
+        HistoryOp { id: 3u64, invoke_ms: 18u64, finish_ms: 30u64, kind: .Cas, expected: .Some(1u64), arg: 2u64, ret_ok: true, ret_val: .Some(2u64) },
+        HistoryOp { id: 4u64, invoke_ms: 31u64, finish_ms: 40u64, kind: .Read, expected: .None, arg: 0u64, ret_ok: true, ret_val: .Some(2u64) },
+    ]
+    assert(check_cas_linearizable(good))
+
+    // Non-linearizable stale read: Write(1) [0..10], Write(2) [11..20], Read()->1 [21..30]
+    let bad: Vec<HistoryOp> = [
+        HistoryOp { id: 1u64, invoke_ms: 0u64, finish_ms: 10u64, kind: .Write, expected: .None, arg: 1u64, ret_ok: true, ret_val: .None },
+        HistoryOp { id: 2u64, invoke_ms: 11u64, finish_ms: 20u64, kind: .Write, expected: .None, arg: 2u64, ret_ok: true, ret_val: .None },
+        HistoryOp { id: 3u64, invoke_ms: 21u64, finish_ms: 30u64, kind: .Read, expected: .None, arg: 0u64, ret_ok: true, ret_val: .Some(1u64) },
+    ]
+    assert(!check_cas_linearizable(bad))
+}
+
+test "sim: 5-node VSR normal consensus, leader read leases, and identical state digests" {
+    let sim = Cluster.new(5u32, 1001u64, NetFaultConfig.clean())
+    // Establish initial heartbeat lease.
+    assert(sim.run_for(15u64, 20u64))
+    assert(sim.replicas[0].has_valid_read_lease(sim.now_ms))
+
+    // Issue 5 sequential Put/Cas ops.
+    for req_n in 1u64..6u64 {
+        sim.submit(0u32, vsr.ClientRequest {
+            client_id: 1u64,
+            request_num: req_n,
+            cmd: .Put { key: "reg", value: encode_u64_val(req_n) },
+        })
+        assert(sim.run_for(10u64, 15u64))
+    }
+
+    // Linearizable 0-RTT lease read on primary.
+    sim.submit(0u32, vsr.ClientRequest {
+        client_id: 2u64,
+        request_num: 1u64,
+        cmd: .Get { key: "reg" },
+    })
+    assert(sim.replicas[0].lease_reads_served >= 1u64)
+    let .Some(rep) = sim.find_reply(2u64, 1u64) else { assert(false); return }
+    match rep.reply {
+        .Value { value } => assert(parse_u64_opt(value) == .Some(5u64))
+        _ => assert(false)
+    }
+
+    // All 5 replicas converge to identical BLAKE3 state digest!
+    assert(sim.run_for(15u64, 20u64))
+    let expected_digest = sim.replicas[0].store.digest()
+    for i in 1u64..5u64 {
+        assert(sim.replicas[i].commit_num == 5u64)
+        assert(sim.replicas[i].store.digest() == expected_digest)
+    }
+}
+
+test "sim: leader isolation partition -> view change -> stale leader rejected -> heal -> linearizable" {
+    let sim = Cluster.new(5u32, 2026u64, NetFaultConfig.clean())
+    let history: Vec<HistoryOp> = []
+
+    // 1. Write 10 on initial primary (node 0).
+    let t0 = sim.now_ms
+    sim.submit(0u32, vsr.ClientRequest {
+        client_id: 10u64,
+        request_num: 1u64,
+        cmd: .Put { key: "x", value: encode_u64_val(10u64) },
+    })
+    assert(sim.run_for(15u64, 20u64))
+    assert(sim.find_reply(10u64, 1u64).is_some())
+    history.push(HistoryOp { id: 1u64, invoke_ms: t0, finish_ms: sim.now_ms, kind: .Write, expected: .None, arg: 10u64, ret_ok: true, ret_val: .None })
+
+    // 2. Partition old primary (node 0) away from nodes 1..4!
+    sim.isolate_node(0u32)
+
+    // Advance past view_change_timeout_ms + lease_ms so nodes 1..4 elect node 1 (view 1)
+    // AND node 0's read lease expires!
+    assert(sim.run_for(60u64, 25u64))
+    assert(!sim.replicas[0].has_valid_read_lease(sim.now_ms))
+    assert(sim.replicas[1].is_primary())
+    assert(sim.replicas[1].view >= 1u64)
+
+    // 3. Stale leader (node 0) receives a Read during partition: lease is expired, so it CANNOT
+    //    return a stale read (it tries quorum barrier which stalls until healed/view-changed).
+    sim.submit(0u32, vsr.ClientRequest {
+        client_id: 99u64,
+        request_num: 1u64,
+        cmd: .Get { key: "x" },
+    })
+    assert(sim.run_for(5u64, 10u64))
+    assert(sim.find_reply(99u64, 1u64).is_none())
+
+    // 4. New primary (node 1) commits CAS(10 -> 20)!
+    let t1 = sim.now_ms
+    sim.submit(1u32, vsr.ClientRequest {
+        client_id: 11u64,
+        request_num: 1u64,
+        cmd: .Cas { key: "x", expected: .Some(encode_u64_val(10u64)), value: encode_u64_val(20u64) },
+    })
+    assert(sim.run_for(20u64, 20u64))
+    let .Some(cas_rep) = sim.find_reply(11u64, 1u64) else { assert(false); return }
+    let swapped = match cas_rep.reply {
+        .CasResult { swapped, .. } => swapped
+        _ => false
+    }
+    assert(swapped)
+    history.push(HistoryOp { id: 2u64, invoke_ms: t1, finish_ms: sim.now_ms, kind: .Cas, expected: .Some(10u64), arg: 20u64, ret_ok: true, ret_val: .Some(20u64) })
+
+    // 5. Heal partition -> node 0 steps down, truncates uncommitted stale read op, adopts view 1 & value 20!
+    sim.heal_all()
+    assert(sim.run_for(40u64, 25u64))
+    let t2 = sim.now_ms
+    sim.submit(1u32, vsr.ClientRequest {
+        client_id: 12u64,
+        request_num: 1u64,
+        cmd: .Get { key: "x" },
+    })
+    assert(sim.run_for(15u64, 20u64))
+    let .Some(read_rep) = sim.find_reply(12u64, 1u64) else { assert(false); return }
+    let val: Option<u64> = match read_rep.reply {
+        .Value { value } => parse_u64_opt(value)
+        _ => .None
+    }
+    assert(val == .Some(20u64))
+    history.push(HistoryOp { id: 3u64, invoke_ms: t2, finish_ms: sim.now_ms, kind: .Read, expected: .None, arg: 0u64, ret_ok: true, ret_val: val })
+
+    // All 5 nodes converge to identical digest and history is strictly linearizable!
+    let digest = sim.replicas[1].store.digest()
+    for i in 0u64..5u64 {
+        assert(sim.replicas[i].store.digest() == digest)
+    }
+    assert(check_cas_linearizable(history))
+}
+
+test "sim: PAR disk bit-flip corruption on follower and primary automatically repairs from peers" {
+    let sim = Cluster.new(5u32, 3030u64, NetFaultConfig.clean())
+    for k in 1u64..5u64 {
+        sim.submit(0u32, vsr.ClientRequest {
+            client_id: 1u64,
+            request_num: k,
+            cmd: .Put { key: "k${k}", value: encode_u64_val(k * 100u64) },
+        })
+        assert(sim.run_for(12u64, 15u64))
+    }
+
+    // Corrupt op 2 on follower 3 AND op 3 on primary 0 (simulating disk bit-flips)!
+    sim.inject_bitflip(3u32, 2u64)
+    sim.inject_bitflip(0u32, 3u64)
+    assert(sim.replicas[3].has_corrupt_or_gap(4u64))
+    assert(sim.replicas[0].has_corrupt_or_gap(4u64))
+
+    // Run protocol ticks -> PAR repairs both corrupted sectors from healthy peers!
+    assert(sim.run_for(25u64, 25u64))
+    assert(!sim.replicas[3].has_corrupt_or_gap(4u64))
+    assert(!sim.replicas[0].has_corrupt_or_gap(4u64))
+    assert(sim.replicas[3].par_repairs_completed >= 1u64)
+    assert(sim.replicas[0].par_repairs_completed >= 1u64)
+
+    // Primary resumes serving new writes and all 5 replicas agree on state digest.
+    sim.submit(0u32, vsr.ClientRequest {
+        client_id: 1u64,
+        request_num: 5u64,
+        cmd: .Put { key: "after_par", value: encode_u64_val(999u64) },
+    })
+    assert(sim.run_for(20u64, 20u64))
+    let d = sim.replicas[0].store.digest()
+    for i in 1u64..5u64 {
+        assert(sim.replicas[i].store.digest() == d)
+    }
+}
+
+test "sim: crash, corrupt disk, and VSR recovery under lossy network + strict linearizability" {
+    let sim = Cluster.new(5u32, 424242u64, NetFaultConfig.lossy())
+    let history: Vec<HistoryOp> = []
+    let next_req = 1u64
+    let cur_expected: Option<u64> = .None
+
+    // Phase 1: commit 3 CAS updates under 12% packet loss + 5% duplication.
+    for step_v in 1u64..4u64 {
+        let .Some(p) = sim.find_primary() else { assert(false); return }
+        let t_inv = sim.now_ms
+        let exp_b: Option<Vec<u8>> = match cur_expected {
+            .Some(v) => .Some(encode_u64_val(v))
+            .None => .None
+        }
+        sim.submit(p, vsr.ClientRequest {
+            client_id: 50u64,
+            request_num: next_req,
+            cmd: .Cas { key: "counter", expected: exp_b, value: encode_u64_val(step_v) },
+        })
+        assert(sim.run_for(40u64, 25u64))
+        match sim.find_reply(50u64, next_req) {
+            .Some(rep) => {
+                let sw = match rep.reply {
+                    .CasResult { swapped, .. } => swapped
+                    _ => false
+                }
+                assert(sw)
+                history.push(HistoryOp {
+                    id: next_req,
+                    invoke_ms: t_inv,
+                    finish_ms: sim.now_ms,
+                    kind: .Cas,
+                    expected: cur_expected,
+                    arg: step_v,
+                    ret_ok: true,
+                    ret_val: .Some(step_v),
+                })
+                cur_expected = .Some(step_v)
+            }
+            .None => {
+                // Indeterminate under lossy network: record with finish_ms = 0.
+                history.push(HistoryOp {
+                    id: next_req,
+                    invoke_ms: t_inv,
+                    finish_ms: 0u64,
+                    kind: .Cas,
+                    expected: cur_expected,
+                    arg: step_v,
+                    ret_ok: false,
+                    ret_val: .None,
+                })
+            }
+        }
+        next_req = next_req + 1u64
+    }
+
+    // Phase 2: crash node 4, corrupt its disk at op 1, restart it while cluster keeps committing!
+    sim.crash_node(4u32)
+    sim.disks[4].corrupt_op(1u64)
+    assert(sim.run_for(15u64, 25u64))
+    sim.restart_node(4u32)
+    assert(sim.replicas[4].status == .Recovering)
+
+    // Let node 4 complete VSR Recovery + PAR healing!
+    assert(sim.run_for(60u64, 25u64))
+    assert(sim.replicas[4].status == .Normal)
+    assert(!sim.replicas[4].has_corrupt_or_gap(sim.replicas[4].commit_num))
+
+    // Final linearizable read from current primary.
+    let .Some(p_final) = sim.find_primary() else { assert(false); return }
+    let t_read = sim.now_ms
+    sim.submit(p_final, vsr.ClientRequest {
+        client_id: 51u64,
+        request_num: 1u64,
+        cmd: .Get { key: "counter" },
+    })
+    assert(sim.run_for(40u64, 25u64))
+    let .Some(r_final) = sim.find_reply(51u64, 1u64) else { assert(false); return }
+    let got_v: Option<u64> = match r_final.reply {
+        .Value { value } => parse_u64_opt(value)
+        _ => .None
+    }
+    history.push(HistoryOp {
+        id: 999u64,
+        invoke_ms: t_read,
+        finish_ms: sim.now_ms,
+        kind: .Read,
+        expected: .None,
+        arg: 0u64,
+        ret_ok: true,
+        ret_val: got_v,
+    })
+
+    // All 5 nodes converge identically and history is strictly linearizable!
+    let final_digest = sim.replicas[p_final.to_u64()].store.digest()
+    for i in 0u64..5u64 {
+        assert(sim.replicas[i].store.digest() == final_digest)
+    }
+    assert(check_cas_linearizable(history))
+}

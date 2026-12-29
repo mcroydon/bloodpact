@@ -1,0 +1,836 @@
+/// Production non-blocking `std.sys.Poll` cluster node for `bloodpact`.
+///
+/// Wires together:
+/// - `swim.Node` (SWIM + Lifeguard membership & failure detection)
+/// - `multivsr.Node` (Multi-VSR + PAR consensus groups)
+/// - `wal` (checksummed hash-chained WAL with explicit PAR bit-flip surfacing)
+/// - Framed TCP peer mesh (`0x01` = SWIM, `0x02` = VSR)
+/// - HTTP/1.1 JSON register/KV/CAS API for Jepsen (`clj-http`), `b4`, and CLI clients
+namespace node;
+
+priv const TAG_SWIM: u8 = 1u8
+priv const TAG_VSR: u8 = 2u8
+priv const MAX_HTTP_SLOTS: u64 = 128u64
+priv const MAX_PEER_IN_SLOTS: u64 = 64u64
+priv const TOKEN_HTTP_LISTENER: u64 = 1u64
+priv const TOKEN_PEER_LISTENER: u64 = 2u64
+priv const TOKEN_HTTP_BASE: u64 = 100u64
+priv const TOKEN_PEER_BASE: u64 = 1000u64
+priv const MAX_HTTP_BODY: u64 = 1_048_576u64
+priv const CLIENT_TIMEOUT_MS: u64 = 2_500u64
+priv const RECONNECT_BACKOFF_MS: u64 = 250u64
+
+pub struct PeerEndpoint {
+    pub id: u32
+    pub peer_host: str
+    pub peer_port: u16
+    pub http_addr: str
+}
+
+pub struct Config {
+    pub node_id: u32
+    pub http_host: str
+    pub http_port: u16
+    pub peer_host: str
+    pub peer_port: u16
+    pub data_dir: str
+    pub num_shards: u32
+    pub sync_wal: bool
+    pub peers: Vec<PeerEndpoint>
+}
+
+pub struct RunError {
+    pub detail: str
+}
+
+priv struct ConnSlot {
+    alive: bool
+    raw_fd: i32
+    rx: std.bytes.Bytes
+}
+
+priv fn ConnSlot.empty() -> ConnSlot {
+    ConnSlot { alive: false, raw_fd: -1i32, rx: std.bytes.Bytes.new() }
+}
+
+@derive(Copy)
+priv struct PendingHttp {
+    slot_idx: u64
+    client_id: u64
+    request_num: u64
+    started_ms: u64
+}
+
+@derive(Copy)
+priv struct PeerTx {
+    raw_fd: i32
+    last_fail_ms: u64
+}
+
+priv fn rand_u64() -> u64 needs { std.sys.Random } {
+    let buf = try { std.sys.Random.bytes(8u64)? } catch {
+        std.os.Errno { .. } => wire.str_bytes("BPCT1234")
+    }
+    let acc = 0u64
+    let n = if buf.len() < 8u64 { buf.len() } else { 8u64 }
+    for i in 0u64..n {
+        acc = acc | (buf[i].to_u64() << (i * 8u64))
+    }
+    acc
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn now_ms_monotonic() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn close_conn_slot(mut slots: Vec<ConnSlot>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+    if !slots[idx].alive { return }
+    let rfd = slots[idx].raw_fd
+    slots[idx].alive = false
+    slots[idx].raw_fd = -1i32
+    slots[idx].rx.clear()
+    if rfd >= 0i32 {
+        let _ = try { std.sys.Poll.deregister(mut poll, rfd)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+    }
+}
+
+priv fn send_all(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let f = std.os.from_raw(raw_fd)
+    let h_off = 0u64
+    let b_off = 0u64
+    let retries = 0u32
+    let ok = true
+    while h_off < head.len() || b_off < body.len() {
+        let sent = try {
+            std.sys.Net.send_vectored2(f, head[h_off..head.len()], body[b_off..body.len()])?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .WouldBlock && retries < 100u32 {
+                    retries = retries + 1u32
+                    std.sys.Clock.sleep(std.time.millis(1i64))
+                    continue
+                }
+                ok = false
+                break
+            }
+        }
+        if sent == 0u64 { ok = false; break }
+        retries = 0u32
+        let h_rem = head.len() - h_off
+        if sent <= h_rem {
+            h_off = h_off + sent
+        } else {
+            h_off = head.len()
+            b_off = b_off + (sent - h_rem)
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn send_http_json(raw_fd: i32, status: str, body: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let bb = std.bytes.of_str(body)
+    let head = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${bb.len()}\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nServer: bloodpact/${wire.BLOODPACT_VERSION}\r\n\r\n"
+    send_all(raw_fd, std.bytes.of_str(head), bb)
+}
+
+priv fn send_nonblocking_full(raw_fd: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(raw_fd)
+    let off = 0u64
+    let empty: [u8; 0] = []
+    let ok = true
+    while off < bytes.len() {
+        let sent = try {
+            std.sys.Net.send_vectored2(f, bytes[off..bytes.len()], empty)?
+        } catch {
+            std.sys.IoError { .. } => {
+                ok = false
+                break
+            }
+        }
+        if sent == 0u64 { ok = false; break }
+        off = off + sent
+    }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn send_peer_frame(
+    mut peer_tx: Vec<PeerTx>,
+    peers: Vec<PeerEndpoint>,
+    to_id: u32,
+    tag: u8,
+    payload: [u8],
+    now_ms: u64,
+) needs { std.sys.Net } {
+    let idx = to_id.to_u64()
+    if idx >= peers.len() || idx >= peer_tx.len() { return }
+    let tagged: Vec<u8> = Vec.with_capacity(1u64 + payload.len())
+    tagged.push(tag)
+    for i in 0u64..payload.len() { tagged.push(payload[i]) }
+    let framed = try { wire.encode_frame(tagged)? } catch {
+        wire.Error.PayloadTooLarge => return
+        wire.Error.Truncated => return
+        wire.Error.BadMagic => return
+        wire.Error.ChecksumMismatch => return
+        wire.Error.InvalidTag => return
+        wire.Error.InvalidUtf8 => return
+    }
+
+    let had_cached = peer_tx[idx].raw_fd >= 0i32
+    if had_cached {
+        if send_nonblocking_full(peer_tx[idx].raw_fd, framed) {
+            return
+        }
+        // Stale socket (e.g. closed during partition): close and try one fresh reconnect immediately.
+        let old = peer_tx[idx].raw_fd
+        peer_tx[idx].raw_fd = -1i32
+        std.sys.Net.close_quiet(std.os.from_raw(old))
+    }
+
+    if !had_cached && peer_tx[idx].last_fail_ms > 0u64 && now_ms < peer_tx[idx].last_fail_ms + RECONNECT_BACKOFF_MS {
+        return
+    }
+    let addr = try { std.sys.SocketAddr.parse_ip(peers[idx].peer_host, peers[idx].peer_port)? } catch {
+        std.Malformed { .. } => { peer_tx[idx].last_fail_ms = now_ms; return }
+    }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 5_000_000i64 }))? } catch {
+        std.sys.IoError { .. } => { peer_tx[idx].last_fail_ms = now_ms; return }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    let rfd = std.os.into_raw(move fd)
+    if send_nonblocking_full(rfd, framed) {
+        peer_tx[idx].raw_fd = rfd
+        peer_tx[idx].last_fail_ms = 0u64
+    } else {
+        peer_tx[idx].raw_fd = -1i32
+        peer_tx[idx].last_fail_ms = now_ms
+        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len() + 8u64)
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push(92u8)
+            out.push(34u8)
+        } else if c == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else if c == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if c == 13u8 {
+            out.push(92u8)
+            out.push(114u8)
+        } else if c == 9u8 {
+            out.push(92u8)
+            out.push(116u8)
+        } else if c >= 32u8 {
+            out.push(c)
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn format_reply_json(rep: vsr.ClientReply, peers: Vec<PeerEndpoint>) -> (str, str) {
+    match rep.reply {
+        .Ok => ("200 OK", "{\"ok\":true,\"view\":${rep.view},\"op\":${rep.op}}\n")
+        .Value { value } => match value {
+            .Some(raw) => {
+                let v = json_escape(std.text.from_utf8_lossy(raw))
+                ("200 OK", "{\"ok\":true,\"found\":true,\"value\":\"${v}\",\"view\":${rep.view},\"op\":${rep.op}}\n")
+            }
+            .None => ("200 OK", "{\"ok\":true,\"found\":false,\"value\":null,\"view\":${rep.view},\"op\":${rep.op}}\n")
+        }
+        .CasResult { swapped, current } => {
+            let sw = if swapped { "true" } else { "false" }
+            let cur_json = match current {
+                .Some(raw) => "\"${json_escape(std.text.from_utf8_lossy(raw))}\""
+                .None => "null"
+            }
+            ("200 OK", "{\"ok\":true,\"swapped\":${sw},\"current\":${cur_json},\"view\":${rep.view},\"op\":${rep.op}}\n")
+        }
+        .NotLeader { leader_hint } => {
+            let lhttp = if leader_hint.to_u64() < peers.len() { peers[leader_hint.to_u64()].http_addr.clone() } else { "" }
+            ("409 Conflict", "{\"ok\":false,\"error\":\"not_leader\",\"leader\":${leader_hint},\"leader_http\":\"${json_escape(lhttp)}\",\"view\":${rep.view}}\n")
+        }
+        .Busy => ("503 Service Unavailable", "{\"ok\":false,\"error\":\"busy\",\"view\":${rep.view}}\n")
+    }
+}
+
+priv fn process_vsr_actions(
+    actions: Vec<multivsr.ShardAction>,
+    mut peer_tx: Vec<PeerTx>,
+    mut http_slots: Vec<ConnSlot>,
+    mut pending: Vec<PendingHttp>,
+    mut poll: std.sys.Poller,
+    config: Config,
+    now_ms: u64,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for i in 0u64..actions.len() {
+        let sa = actions[i].clone()
+        match sa.action {
+            .PersistEntry { entry } => {
+                if !config.data_dir.is_empty() {
+                    let path = wal.shard_wal_path(config.data_dir, sa.shard_id)
+                    let _ = try { wal.append_entry(path, entry, config.sync_wal)?; true } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                }
+            }
+            .Send { to, msg } => {
+                let raw = vsr.encode_msg(msg)
+                send_peer_frame(mut peer_tx, config.peers, to, TAG_VSR, raw, now_ms)
+            }
+            .ReplyClient { reply } => {
+                let matched_idx: Option<u64> = .None
+                for p_idx in 0u64..pending.len() {
+                    if pending[p_idx].client_id == reply.client_id && pending[p_idx].request_num == reply.request_num {
+                        matched_idx = .Some(p_idx)
+                        break
+                    }
+                }
+                match matched_idx {
+                    .Some(pi) => {
+                        let slot_idx = pending[pi].slot_idx
+                        // Remove matched pending entry.
+                        let next_p: Vec<PendingHttp> = []
+                        for k in 0u64..pending.len() {
+                            if k != pi { next_p.push(pending[k]) }
+                        }
+                        pending = next_p
+                        if slot_idx < http_slots.len() && http_slots[slot_idx].alive {
+                            let (status, body) = format_reply_json(reply, config.peers)
+                            let _ = send_http_json(http_slots[slot_idx].raw_fd, status, body)
+                            close_conn_slot(mut http_slots, mut poll, slot_idx)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 { return .None }
+    for i in 0u64..(buf.len() - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+    }
+    .None
+}
+
+priv fn parse_header_u64(head_str: str, name_lower: str) -> Option<u64> {
+    let lines = head_str.split("\r\n")
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        let colon: Option<u64> = .None
+        let lb = std.bytes.of_str(line)
+        for k in 0u64..lb.len() {
+            if lb[k] == 58u8 { colon = .Some(k); break }
+        }
+        match colon {
+            .Some(ci) => {
+                let hname = ascii_lower(std.text.from_utf8_lossy(lb[0u64..ci]).trim())
+                if hname == name_lower {
+                    let hval = std.text.from_utf8_lossy(lb[(ci + 1u64)..lb.len()]).trim()
+                    let parsed: Option<u64> = try { .Some(std.num.parse_u64(hval)?) } catch {
+                        std.Malformed { .. } => .None
+                        std.Overflow { .. } => .None
+                    }
+                    return parsed
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+priv fn query_param(query: str, key: str) -> Option<str> {
+    if query.is_empty() { return .None }
+    let parts = query.split("&")
+    let prefix = "${key}="
+    for i in 0u64..parts.len() {
+        let p = parts[i]
+        if p.starts_with(prefix) {
+            let pb = std.bytes.of_str(p)
+            let plen = std.bytes.of_str(prefix).len()
+            return .Some(url_decode(std.text.from_utf8_lossy(pb[plen..pb.len()])))
+        }
+    }
+    .None
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        .Some(c - 48u8)
+    } else if c >= 65u8 && c <= 70u8 {
+        .Some(c - 55u8)
+    } else if c >= 97u8 && c <= 102u8 {
+        .Some(c - 87u8)
+    } else {
+        .None
+    }
+}
+
+priv fn url_decode(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == 37u8 && i + 2u64 < b.len() {
+            match hex_nibble(b[i + 1u64]) {
+                .Some(hi) => match hex_nibble(b[i + 2u64]) {
+                    .Some(lo) => {
+                        out.push((hi << 4u8) | lo)
+                        i = i + 3u64
+                        continue
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+        } else if b[i] == 43u8 {
+            out.push(32u8)
+            i = i + 1u64
+            continue
+        }
+        out.push(b[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn build_health_json(config: Config, mvsr: multivsr.Node, sw: swim.Node) -> str {
+    let s0 = mvsr.shards[0]
+    let st_str = match s0.status {
+        .Normal => "normal"
+        .ViewChange => "view_change"
+        .Recovering => "recovering"
+    }
+    let alive = sw.alive_ids()
+    let alive_str = "["
+    for i in 0u64..alive.len() {
+        if i > 0u64 { alive_str = "${alive_str}," }
+        alive_str = "${alive_str}${alive[i]}"
+    }
+    alive_str = "${alive_str}]"
+    let dig = s0.store.digest().to_hex()
+    "{\"ok\":true,\"version\":\"${wire.BLOODPACT_VERSION}\",\"node_id\":${config.node_id},\"shards\":${config.num_shards},\"view\":${s0.view},\"status\":\"${st_str}\",\"primary\":${s0.primary_idx()},\"is_primary\":${if s0.is_primary() { "true" } else { "false" }},\"op\":${s0.op_num},\"commit\":${s0.commit_num},\"applied\":${s0.last_applied},\"par_repairs\":${s0.par_repairs_completed},\"lease_reads\":${s0.lease_reads_served},\"swim_lhm\":${sw.lhm},\"alive_peers\":${alive_str},\"digest\":\"${dig}\"}\n"
+}
+
+/// Runs a live `bloodpact` cluster node (HTTP/1.1 client API + framed TCP SWIM/VSR mesh + WAL).
+pub fn run(config: Config) -> u8 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+} fails { RunError } {
+    if !config.data_dir.is_empty() {
+        try { wal.ensure_dir(config.data_dir)? } catch {
+            std.sys.IoError { .. } => fail RunError { detail: "cannot create data_dir '${config.data_dir}'" }
+        }
+    }
+
+    let replica_count = if config.peers.is_empty() { 1u32 } else { config.peers.len().to_u32() }
+    let num_shards = if config.num_shards == 0u32 { 1u32 } else { config.num_shards }
+
+    // 1. Initialize Multi-VSR shards, restoring from WAL (with PAR corrupt_ops!) if present.
+    let mvsr = multivsr.Node.new(config.node_id, replica_count, num_shards)
+    let startup_nonce = rand_u64() | 1u64
+    if !config.data_dir.is_empty() {
+        for sid in 0u32..num_shards {
+            let path = wal.shard_wal_path(config.data_dir, sid)
+            let loaded = try { wal.load_file(path)? } catch {
+                std.sys.IoError { .. } => wal.LoadResult { entries: [], corrupt_ops: [], truncated_tail_bytes: 0u64 }
+            }
+            if !loaded.entries.is_empty() || !loaded.corrupt_ops.is_empty() {
+                mvsr.shards[sid.to_u64()] = vsr.Replica.from_wal(
+                    vsr.Config.default(sid, config.node_id, replica_count),
+                    loaded.entries,
+                    loaded.corrupt_ops,
+                    startup_nonce + sid.to_u64(),
+                )
+            }
+        }
+    }
+
+    // 2. Initialize SWIM + Lifeguard node.
+    let self_peer_addr = "${config.peer_host}:${config.peer_port}"
+    let sw = swim.Node.new(config.node_id, self_peer_addr, swim.Config.default(), rand_u64())
+    let start_ms = now_ms_monotonic()
+    for i in 0u64..config.peers.len() {
+        let p = config.peers[i]
+        sw.add_peer(p.id, "${p.peer_host}:${p.peer_port}", start_ms)
+    }
+
+    // 3. Open HTTP and Peer TCP listeners + non-blocking Poller.
+    let http_addr = try { std.sys.SocketAddr.parse_ip(config.http_host, config.http_port)? } catch {
+        std.Malformed { .. } => fail RunError { detail: "invalid http bind '${config.http_host}:${config.http_port}'" }
+    }
+    let peer_addr = try { std.sys.SocketAddr.parse_ip(config.peer_host, config.peer_port)? } catch {
+        std.Malformed { .. } => fail RunError { detail: "invalid peer bind '${config.peer_host}:${config.peer_port}'" }
+    }
+
+    let listen_opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32, v6_only: .None }
+    let http_l = try { std.sys.Net.listen(http_addr, listen_opts)? } catch {
+        std.sys.IoError { .. } => fail RunError { detail: "failed to listen HTTP ${config.http_host}:${config.http_port}" }
+    }
+    let peer_l = try { std.sys.Net.listen(peer_addr, listen_opts)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move http_l)
+            fail RunError { detail: "failed to listen peer ${config.peer_host}:${config.peer_port}" }
+        }
+    }
+    let _ = try { std.sys.Net.set_nonblocking(http_l, true)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Net.set_nonblocking(peer_l, true)?; true } catch { std.sys.IoError { .. } => false }
+
+    let poll = try { std.sys.Poll.open()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move http_l)
+            std.sys.Net.close_quiet(move peer_l)
+            fail RunError { detail: "poll open failed" }
+        }
+    }
+    let raw_http_l = std.os.into_raw(move http_l)
+    let raw_peer_l = std.os.into_raw(move peer_l)
+    let _ = try { std.sys.Poll.register(mut poll, raw_http_l, std.sys.Token { raw: TOKEN_HTTP_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Poll.register(mut poll, raw_peer_l, std.sys.Token { raw: TOKEN_PEER_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+
+    let http_slots: Vec<ConnSlot> = Vec.with_capacity(MAX_HTTP_SLOTS)
+    for _ in 0u64..MAX_HTTP_SLOTS { http_slots.push(ConnSlot.empty()) }
+    let peer_in_slots: Vec<ConnSlot> = Vec.with_capacity(MAX_PEER_IN_SLOTS)
+    for _ in 0u64..MAX_PEER_IN_SLOTS { peer_in_slots.push(ConnSlot.empty()) }
+    let peer_tx: Vec<PeerTx> = Vec.with_capacity(config.peers.len())
+    for _ in 0u64..config.peers.len() { peer_tx.push(PeerTx { raw_fd: -1i32, last_fail_ms: 0u64 }) }
+    let pending: Vec<PendingHttp> = []
+    let next_local_cid = 1_000_000u64 + (config.node_id.to_u64() * 100_000u64)
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
+
+    std.sys.Stdio.eprintln("bloodpact v${wire.BLOODPACT_VERSION} node=${config.node_id} shards=${num_shards} http=${config.http_host}:${config.http_port} peer=${config.peer_host}:${config.peer_port}")
+
+    while true {
+        events.clear()
+        let _ = try { std.sys.Poll.wait(mut poll, mut events, .Some(10_000_000u64))?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        let now_ms = now_ms_monotonic()
+
+        // 1. Handle ready socket events.
+        for ei in 0u64..events.len() {
+            let tok = events[ei].token.raw
+            if tok == TOKEN_HTTP_LISTENER {
+                let lf = std.os.from_raw(raw_http_l)
+                while true {
+                    let cfd = try { std.sys.Net.accept_nonblocking(lf)? } catch {
+                        std.sys.IoError { .. } => break
+                    }
+                    let rfd = std.os.into_raw(move cfd)
+                    let placed = for si in 0u64..MAX_HTTP_SLOTS {
+                        if !http_slots[si].alive {
+                            http_slots[si].alive = true
+                            http_slots[si].raw_fd = rfd
+                            http_slots[si].rx.clear()
+                            let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_HTTP_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !placed {
+                        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+                    }
+                }
+                let _ = std.os.into_raw(move lf)
+            } else if tok == TOKEN_PEER_LISTENER {
+                let pf = std.os.from_raw(raw_peer_l)
+                while true {
+                    let pfd = try { std.sys.Net.accept_nonblocking(pf)? } catch {
+                        std.sys.IoError { .. } => break
+                    }
+                    let rfd = std.os.into_raw(move pfd)
+                    let placed = for si in 0u64..MAX_PEER_IN_SLOTS {
+                        if !peer_in_slots[si].alive {
+                            peer_in_slots[si].alive = true
+                            peer_in_slots[si].raw_fd = rfd
+                            peer_in_slots[si].rx.clear()
+                            let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_PEER_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !placed {
+                        std.sys.Net.close_quiet(std.os.from_raw(rfd))
+                    }
+                }
+                let _ = std.os.into_raw(move pf)
+            } else if tok >= TOKEN_PEER_BASE && tok < TOKEN_PEER_BASE + MAX_PEER_IN_SLOTS {
+                let si = tok - TOKEN_PEER_BASE
+                if peer_in_slots[si].alive {
+                    let cf = std.os.from_raw(peer_in_slots[si].raw_fd)
+                    let closed = false
+                    while true {
+                        let n = try { std.sys.Net.recv(cf, mut peer_in_slots[si].rx)? } catch {
+                            std.sys.IoError { kind, .. } => {
+                                if kind != .WouldBlock { closed = true }
+                                break
+                            }
+                        }
+                        if n == 0u64 { closed = true; break }
+                    }
+                    let _ = std.os.into_raw(move cf)
+
+                    // Drain all complete BPCT frames from peer_in_slots[si].rx.
+                    while true {
+                        let view = peer_in_slots[si].rx.view_of()
+                        let maybe_frame: Option<wire.DecodedFrame> = try { wire.try_decode_frame(view)? } catch {
+                            wire.Error.BadMagic => { closed = true; .None }
+                            wire.Error.ChecksumMismatch => { closed = true; .None }
+                            wire.Error.PayloadTooLarge => { closed = true; .None }
+                            wire.Error.Truncated => .None
+                            wire.Error.InvalidTag => { closed = true; .None }
+                            wire.Error.InvalidUtf8 => { closed = true; .None }
+                        }
+                        match maybe_frame {
+                            .None => break
+                            .Some(fr) => {
+                                peer_in_slots[si].rx.consume(fr.consumed)
+                                if fr.payload.len() >= 2u64 {
+                                    let ptag = fr.payload[0u64]
+                                    let inner = fr.payload[1u64..fr.payload.len()]
+                                    if ptag == TAG_SWIM {
+                                        let sm_opt: Option<swim.Msg> = try { .Some(swim.decode_msg(inner)?) } catch {
+                                            wire.Error.Truncated => .None
+                                            wire.Error.BadMagic => .None
+                                            wire.Error.ChecksumMismatch => .None
+                                            wire.Error.PayloadTooLarge => .None
+                                            wire.Error.InvalidTag => .None
+                                            wire.Error.InvalidUtf8 => .None
+                                        }
+                                        match sm_opt {
+                                            .Some(sm) => {
+                                                let sout = sw.on_message(sm, now_ms)
+                                                for oi in 0u64..sout.len() {
+                                                    let enc = swim.encode_msg(sout[oi].msg.clone())
+                                                    send_peer_frame(mut peer_tx, config.peers, sout[oi].to, TAG_SWIM, enc, now_ms)
+                                                }
+                                            }
+                                            .None => {}
+                                        }
+                                    } else if ptag == TAG_VSR {
+                                        let vm_opt: Option<vsr.Msg> = try { .Some(vsr.decode_msg(inner)?) } catch {
+                                            wire.Error.Truncated => .None
+                                            wire.Error.BadMagic => .None
+                                            wire.Error.ChecksumMismatch => .None
+                                            wire.Error.PayloadTooLarge => .None
+                                            wire.Error.InvalidTag => .None
+                                            wire.Error.InvalidUtf8 => .None
+                                        }
+                                        match vm_opt {
+                                            .Some(vm) => {
+                                                let acts = mvsr.on_message(vm, now_ms)
+                                                process_vsr_actions(acts, mut peer_tx, mut http_slots, mut pending, mut poll, config, now_ms)
+                                            }
+                                            .None => {}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if closed {
+                        close_conn_slot(mut peer_in_slots, mut poll, si)
+                    }
+                }
+            } else if tok >= TOKEN_HTTP_BASE && tok < TOKEN_HTTP_BASE + MAX_HTTP_SLOTS {
+                let si = tok - TOKEN_HTTP_BASE
+                if http_slots[si].alive {
+                    let cf = std.os.from_raw(http_slots[si].raw_fd)
+                    let closed = false
+                    while true {
+                        let n = try { std.sys.Net.recv(cf, mut http_slots[si].rx)? } catch {
+                            std.sys.IoError { kind, .. } => {
+                                if kind != .WouldBlock { closed = true }
+                                break
+                            }
+                        }
+                        if n == 0u64 { closed = true; break }
+                        if http_slots[si].rx.len() > MAX_HTTP_BODY + 8192u64 {
+                            closed = true
+                            break
+                        }
+                    }
+                    let _ = std.os.into_raw(move cf)
+
+                    let view = http_slots[si].rx.view_of()
+                    match find_header_end(view) {
+                        .Some(hend) => {
+                            let head_str = std.text.from_utf8_lossy(view[0u64..hend])
+                            let clen = parse_header_u64(head_str, "content-length") ?? 0u64
+                            if clen > MAX_HTTP_BODY {
+                                let _ = send_http_json(http_slots[si].raw_fd, "413 Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}\n")
+                                close_conn_slot(mut http_slots, mut poll, si)
+                            } else if view.len() >= hend + clen {
+                                let body_bytes = wire.clone_bytes(view[hend..(hend + clen)])
+                                // Parse request line: METHOD TARGET HTTP/1.x
+                                let lines = head_str.split("\r\n")
+                                let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+                                if parts.len() < 2u64 {
+                                    let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"bad_request\"}\n")
+                                    close_conn_slot(mut http_slots, mut poll, si)
+                                } else {
+                                    let method = parts[0]
+                                    let target = parts[1]
+                                    let qsplit = target.split("?")
+                                    let path = qsplit[0]
+                                    let query = if qsplit.len() > 1u64 { qsplit[1] } else { "" }
+
+                                    if path == "/health" {
+                                        let hjson = build_health_json(config, mvsr, sw)
+                                        let _ = send_http_json(http_slots[si].raw_fd, "200 OK", hjson)
+                                        close_conn_slot(mut http_slots, mut poll, si)
+                                    } else if path == "/v1/list" && method == "GET" {
+                                        let pfx = query_param(query, "prefix") ?? ""
+                                        let lim_s = query_param(query, "limit") ?? "100"
+                                        let lim = try { std.num.parse_u64(lim_s)? } catch {
+                                            std.Malformed { .. } => 100u64
+                                            std.Overflow { .. } => 100u64
+                                        }
+                                        let items = mvsr.list_prefix_all(pfx, lim)
+                                        let j = "{\"ok\":true,\"items\":["
+                                        for ii in 0u64..items.len() {
+                                            if ii > 0u64 { j = "${j}," }
+                                            let k_esc = json_escape(items[ii].key)
+                                            let v_esc = json_escape(std.text.from_utf8_lossy(items[ii].value))
+                                            j = "${j}{\"key\":\"${k_esc}\",\"value\":\"${v_esc}\"}"
+                                        }
+                                        j = "${j}]}\n"
+                                        let _ = send_http_json(http_slots[si].raw_fd, "200 OK", j)
+                                        close_conn_slot(mut http_slots, mut poll, si)
+                                    } else if path == "/v1/admin/corrupt" && method == "POST" {
+                                        let sid_s = query_param(query, "shard") ?? "0"
+                                        let op_s = query_param(query, "op") ?? "1"
+                                        let sid = (try { std.num.parse_u64(sid_s)? } catch {
+                                            std.Malformed { .. } => 0u64
+                                            std.Overflow { .. } => 0u64
+                                        }).to_u32()
+                                        let cop = try { std.num.parse_u64(op_s)? } catch {
+                                            std.Malformed { .. } => 1u64
+                                            std.Overflow { .. } => 1u64
+                                        }
+                                        if sid < mvsr.num_shards {
+                                            let raw_acts = mvsr.shards[sid.to_u64()].mark_corrupt(cop)
+                                            let sacts: Vec<multivsr.ShardAction> = []
+                                            for ai in 0u64..raw_acts.len() {
+                                                sacts.push(multivsr.ShardAction { shard_id: sid, action: raw_acts[ai].clone() })
+                                            }
+                                            process_vsr_actions(sacts, mut peer_tx, mut http_slots, mut pending, mut poll, config, now_ms)
+                                        }
+                                        let _ = send_http_json(http_slots[si].raw_fd, "200 OK", "{\"ok\":true,\"corrupted_op\":${cop}}\n")
+                                        close_conn_slot(mut http_slots, mut poll, si)
+                                    } else if path.starts_with("/v1/kv/") || path.starts_with("/v1/cas/") {
+                                        let pb = std.bytes.of_str(path)
+                                        let key = if path.starts_with("/v1/kv/") {
+                                            url_decode(std.text.from_utf8_lossy(pb[7u64..pb.len()]))
+                                        } else {
+                                            url_decode(std.text.from_utf8_lossy(pb[8u64..pb.len()]))
+                                        }
+                                        let cid = parse_header_u64(head_str, "x-client-id") ?? next_local_cid
+                                        next_local_cid = next_local_cid + 1u64
+                                        let rnum = parse_header_u64(head_str, "x-request-num") ?? 1u64
+                                        let cmd: Option<vsr.Command> = if path.starts_with("/v1/cas/") && method == "POST" {
+                                            let exp_opt: Option<Vec<u8>> = match query_param(query, "expected") {
+                                                .Some(ev) => .Some(std.bytes.of_str(ev))
+                                                .None => .None
+                                            }
+                                            .Some(.Cas { key, expected: exp_opt, value: body_bytes })
+                                        } else if method == "GET" {
+                                            .Some(.Get { key })
+                                        } else if method == "PUT" {
+                                            .Some(.Put { key, value: body_bytes })
+                                        } else if method == "DELETE" {
+                                            .Some(.Delete { key })
+                                        } else {
+                                            .None
+                                        }
+                                        match cmd {
+                                            .Some(c) => {
+                                                pending.push(PendingHttp {
+                                                    slot_idx: si,
+                                                    client_id: cid,
+                                                    request_num: rnum,
+                                                    started_ms: now_ms,
+                                                })
+                                                let acts = mvsr.on_client_request(vsr.ClientRequest {
+                                                    client_id: cid,
+                                                    request_num: rnum,
+                                                    cmd: c,
+                                                }, now_ms)
+                                                process_vsr_actions(acts, mut peer_tx, mut http_slots, mut pending, mut poll, config, now_ms)
+                                            }
+                                            .None => {
+                                                let _ = send_http_json(http_slots[si].raw_fd, "405 Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}\n")
+                                                close_conn_slot(mut http_slots, mut poll, si)
+                                            }
+                                        }
+                                    } else {
+                                        let _ = send_http_json(http_slots[si].raw_fd, "404 Not Found", "{\"ok\":false,\"error\":\"not_found\"}\n")
+                                        close_conn_slot(mut http_slots, mut poll, si)
+                                    }
+                                }
+                            } else if closed {
+                                close_conn_slot(mut http_slots, mut poll, si)
+                            }
+                        }
+                        .None => {
+                            if closed {
+                                close_conn_slot(mut http_slots, mut poll, si)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Tick SWIM + Lifeguard and Multi-VSR + PAR.
+        let sw_out = sw.tick(now_ms)
+        for oi in 0u64..sw_out.len() {
+            let enc = swim.encode_msg(sw_out[oi].msg.clone())
+            send_peer_frame(mut peer_tx, config.peers, sw_out[oi].to, TAG_SWIM, enc, now_ms)
+        }
+        let vsr_acts = mvsr.tick(now_ms)
+        process_vsr_actions(vsr_acts, mut peer_tx, mut http_slots, mut pending, mut poll, config, now_ms)
+
+        // 3. Timeout stale pending HTTP requests (never return stale data; return 503 indeterminate!).
+        let still_pending: Vec<PendingHttp> = []
+        for pi in 0u64..pending.len() {
+            let p = pending[pi]
+            if now_ms >= p.started_ms + CLIENT_TIMEOUT_MS {
+                if p.slot_idx < http_slots.len() && http_slots[p.slot_idx].alive {
+                    let _ = send_http_json(http_slots[p.slot_idx].raw_fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"timeout\"}\n")
+                    close_conn_slot(mut http_slots, mut poll, p.slot_idx)
+                }
+            } else {
+                still_pending.push(p)
+            }
+        }
+        pending = still_pending
+    }
+    0u8
+}

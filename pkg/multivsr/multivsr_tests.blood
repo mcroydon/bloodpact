@@ -1,0 +1,27 @@
+namespace multivsr;
+
+test "multivsr: rotating primaries spread leadership evenly across nodes" {
+    let n0 = Node.new(0u32, 3u32, 9u32)
+    let n1 = Node.new(1u32, 3u32, 9u32)
+    let n2 = Node.new(2u32, 3u32, 9u32)
+    assert(n0.primary_shard_count() == 3u64)
+    assert(n1.primary_shard_count() == 3u64)
+    assert(n2.primary_shard_count() == 3u64)
+}
+
+test "multivsr: single-node multi-shard writes and merged sorted prefix scan" {
+    let node = Node.new(0u32, 1u32, 8u32)
+    let keys: [str; 4] = ["b/z.txt", "b/a.txt", "b/m.txt", "other/x.txt"]
+    for i in 0u64..4u64 {
+        let _ = node.on_client_request(vsr.ClientRequest {
+            client_id: 1u64,
+            request_num: i + 1u64,
+            cmd: .Put { key: keys[i].clone(), value: wire.str_bytes("ok") },
+        }, 10u64 * (i + 1u64))
+    }
+    let listed = node.list_prefix_all("b/", 10u64)
+    assert(listed.len() == 3u64)
+    assert(listed[0].key == "b/a.txt")
+    assert(listed[1].key == "b/m.txt")
+    assert(listed[2].key == "b/z.txt")
+}

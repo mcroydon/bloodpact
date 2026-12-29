@@ -1,0 +1,1551 @@
+/// Pure sans-I/O Viewstamped Replication Revisited + Protocol-Aware Recovery (VSR + PAR).
+///
+/// Key properties (`caps: []`, zero `unsafe`):
+/// - Deterministic primary rotation (`primary = (shard_id + view) % replica_count`) — zero split-vote storms
+/// - BLAKE3-128 hash-chained log entries (`parent` -> `checksum`) for tamper/bit-flip detection
+/// - Protocol-Aware Recovery (PAR): corrupt WAL sectors are marked `.Corrupt` and repaired from healthy
+///   peers via `RequestPrepare` / `RepairPrepare` instead of panicking or silently truncating committed history
+/// - Linearizable reads via active leader lease (0-RTT fast path) with automatic quorum fallback
+/// - Client session table for exactly-once execution across retries and view changes
+/// - Scales down to `replica_count == 1` (immediate local commit) and up to 3/5/7 replicas per shard
+namespace vsr;
+
+@derive(Copy, Eq)
+pub enum ReplicaStatus {
+    Normal
+    ViewChange
+    Recovering
+}
+
+/// Configuration for a single VSR replica belonging to shard `shard_id`.
+@derive(Copy)
+pub struct Config {
+    pub shard_id: u32
+    pub replica_idx: u32
+    pub replica_count: u32
+    pub heartbeat_ms: u64
+    pub view_change_timeout_ms: u64
+    pub lease_ms: u64
+    pub repair_interval_ms: u64
+}
+
+pub fn Config.default(shard_id: u32, replica_idx: u32, replica_count: u32) -> Config {
+    Config {
+        shard_id,
+        replica_idx,
+        replica_count,
+        heartbeat_ms: 100u64,
+        view_change_timeout_ms: 600u64,
+        lease_ms: 400u64,
+        repair_interval_ms: 150u64,
+    }
+}
+
+pub fn Config.quorum(this: Config) -> u64 {
+    (this.replica_count.to_u64() / 2u64) + 1u64
+}
+
+pub fn Config.primary_for_view(this: Config, view: u64) -> u32 {
+    if this.replica_count == 0u32 { return 0u32 }
+    ((this.shard_id.to_u64() + view) % this.replica_count.to_u64()).to_u32()
+}
+
+/// Hash-chained, BLAKE3-128 checksummed replicated log entry.
+pub struct LogEntry {
+    pub op: u64
+    pub view: u64
+    pub parent: wire.Hash128
+    pub checksum: wire.Hash128
+    pub client_id: u64
+    pub request_num: u64
+    pub cmd: Command
+}
+
+pub fn compute_entry_checksum(
+    op: u64,
+    view: u64,
+    parent: wire.Hash128,
+    client_id: u64,
+    request_num: u64,
+    cmd: Command,
+) -> wire.Hash128 {
+    let w = wire.Writer.new()
+    w.put_u64_le(op)
+    w.put_u64_le(view)
+    w.put_hash128(parent)
+    w.put_u64_le(client_id)
+    w.put_u64_le(request_num)
+    encode_command(mut w, cmd)
+    wire.blake3_128(w.as_bytes())
+}
+
+pub fn LogEntry.new(
+    op: u64,
+    view: u64,
+    parent: wire.Hash128,
+    client_id: u64,
+    request_num: u64,
+    cmd: Command,
+) -> LogEntry {
+    let checksum = compute_entry_checksum(op, view, parent, client_id, request_num, cmd.clone_cmd())
+    LogEntry { op, view, parent, checksum, client_id, request_num, cmd: cmd.clone() }
+}
+
+pub fn LogEntry.verify_checksum(this: LogEntry) -> bool {
+    let expected = compute_entry_checksum(
+        this.op,
+        this.view,
+        this.parent,
+        this.client_id,
+        this.request_num,
+        this.cmd.clone_cmd(),
+    )
+    expected == this.checksum
+}
+
+pub fn LogEntry.clone_entry(this: LogEntry) -> LogEntry {
+    LogEntry {
+        op: this.op,
+        view: this.view,
+        parent: this.parent,
+        checksum: this.checksum,
+        client_id: this.client_id,
+        request_num: this.request_num,
+        cmd: this.cmd.clone_cmd(),
+    }
+}
+
+pub fn encode_log_entry(mut w: wire.Writer, entry: LogEntry) {
+    w.put_u64_le(entry.op)
+    w.put_u64_le(entry.view)
+    w.put_hash128(entry.parent)
+    w.put_hash128(entry.checksum)
+    w.put_u64_le(entry.client_id)
+    w.put_u64_le(entry.request_num)
+    encode_command(mut w, entry.cmd)
+}
+
+pub fn decode_log_entry(mut r: wire.Reader) -> LogEntry fails { wire.Error } {
+    let op = r.read_u64_le()?
+    let view = r.read_u64_le()?
+    let parent = r.read_hash128()?
+    let checksum = r.read_hash128()?
+    let client_id = r.read_u64_le()?
+    let request_num = r.read_u64_le()?
+    let cmd = decode_command(mut r)?
+    LogEntry { op, view, parent, checksum, client_id, request_num, cmd: cmd.clone() }
+}
+
+/// PAR slot state: explicitly distinguishes missing, intact, and storage-corrupted entries.
+pub enum SlotState {
+    Empty
+    Present { entry: LogEntry }
+    Corrupt { op: u64 }
+}
+
+/// Client request submitted to a VSR replica.
+pub struct ClientRequest {
+    pub client_id: u64
+    pub request_num: u64
+    pub cmd: Command
+}
+
+/// Client reply emitted once an operation is linearizably committed and applied.
+pub struct ClientReply {
+    pub client_id: u64
+    pub request_num: u64
+    pub view: u64
+    pub op: u64
+    pub reply: Reply
+}
+
+/// Wire messages exchanged between VSR replicas.
+pub enum Msg {
+    Prepare { shard_id: u32, view: u64, commit_num: u64, from: u32, entry: LogEntry }
+    PrepareOk { shard_id: u32, view: u64, op: u64, checksum: wire.Hash128, from: u32 }
+    Commit { shard_id: u32, view: u64, commit_num: u64, op_num: u64, commit_checksum: wire.Hash128, from: u32 }
+    HeartbeatOk { shard_id: u32, view: u64, op_num: u64, commit_num: u64, from: u32 }
+    StartViewChange { shard_id: u32, view: u64, from: u32 }
+    DoViewChange {
+        shard_id: u32
+        view: u64
+        old_view: u64
+        op_num: u64
+        commit_num: u64
+        from: u32
+        entries: Vec<LogEntry>
+    }
+    StartView {
+        shard_id: u32
+        view: u64
+        op_num: u64
+        commit_num: u64
+        from: u32
+        entries: Vec<LogEntry>
+    }
+    RequestPrepare { shard_id: u32, view: u64, op: u64, from: u32 }
+    RepairPrepare { shard_id: u32, view: u64, from: u32, entry: LogEntry }
+    Recovery { shard_id: u32, nonce: u64, from: u32 }
+    RecoveryResponse {
+        shard_id: u32
+        view: u64
+        nonce: u64
+        is_primary: bool
+        op_num: u64
+        commit_num: u64
+        from: u32
+        entries: Vec<LogEntry>
+    }
+}
+
+/// Side-effect actions emitted by the sans-I/O VSR replica for the runtime shell (or DST simulator).
+pub enum Action {
+    Send { to: u32, msg: Msg }
+    PersistEntry { entry: LogEntry }
+    ReplyClient { reply: ClientReply }
+}
+
+priv struct ClientSession {
+    client_id: u64
+    last_req_num: u64
+    last_op: u64
+    last_reply: Reply
+}
+
+priv struct PendingAcks {
+    op: u64
+    view: u64
+    checksum: wire.Hash128
+    acks: Vec<u32>
+}
+
+priv struct DoViewChangeRecord {
+    from: u32
+    old_view: u64
+    op_num: u64
+    commit_num: u64
+    entries: Vec<LogEntry>
+}
+
+priv struct RecoveryRecord {
+    from: u32
+    view: u64
+    is_primary: bool
+    op_num: u64
+    commit_num: u64
+    entries: Vec<LogEntry>
+}
+
+/// Pure sans-I/O VSR + PAR replica state machine.
+pub struct Replica {
+    pub config: Config
+    pub status: ReplicaStatus
+    pub view: u64
+    pub normal_view: u64
+    pub op_num: u64
+    pub commit_num: u64
+    pub last_applied: u64
+    pub store: KvStore
+    pub par_repairs_completed: u64
+    pub lease_reads_served: u64
+    priv slots: Vec<SlotState> // 1-indexed: slots[op - 1] holds op
+    priv pending_acks: Vec<PendingAcks>
+    priv sessions: Vec<ClientSession>
+    priv svc_votes: Vec<u32>
+    priv dvc_records: Vec<DoViewChangeRecord>
+    priv rec_nonce: u64
+    priv rec_records: Vec<RecoveryRecord>
+    priv peer_ack_ms: Vec<u64>
+    priv last_primary_ms: u64
+    priv last_heartbeat_ms: u64
+    priv last_repair_ms: u64
+    priv sent_dvc_for_view: u64
+}
+
+pub fn Replica.new(config: Config) -> Replica {
+    let acks: Vec<u64> = Vec.with_capacity(config.replica_count.to_u64())
+    for _ in 0u32..config.replica_count {
+        acks.push(0u64)
+    }
+    Replica {
+        config,
+        status: .Normal,
+        view: 0u64,
+        normal_view: 0u64,
+        op_num: 0u64,
+        commit_num: 0u64,
+        last_applied: 0u64,
+        store: KvStore.new(),
+        par_repairs_completed: 0u64,
+        lease_reads_served: 0u64,
+        slots: [],
+        pending_acks: [],
+        sessions: [],
+        svc_votes: [],
+        dvc_records: [],
+        rec_nonce: 0u64,
+        rec_records: [],
+        peer_ack_ms: acks,
+        last_primary_ms: 0u64,
+        last_heartbeat_ms: 0u64,
+        last_repair_ms: 0u64,
+        sent_dvc_for_view: 0u64,
+    }
+}
+
+/// Restores a replica from persisted WAL entries (and optional corrupt op indices detected by WAL CRC).
+/// Transitions to `.Recovering` when `replica_count > 1` so PAR and VSR recovery synchronize with peers.
+pub fn Replica.from_wal(
+    config: Config,
+    entries: Vec<LogEntry>,
+    corrupt_ops: Vec<u64>,
+    nonce: u64,
+) -> Replica {
+    let r = Replica.new(config)
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone_entry()
+        if e.op > 0u64 && e.verify_checksum() {
+            r.put_slot_present(e.clone_entry())
+            if e.op > r.op_num { r.op_num = e.op }
+            if e.view > r.view {
+                r.view = e.view
+                r.normal_view = e.view
+            }
+        } else if e.op > 0u64 {
+            r.set_slot_corrupt(e.op)
+            if e.op > r.op_num { r.op_num = e.op }
+        }
+    }
+    for i in 0u64..corrupt_ops.len() {
+        let cop = corrupt_ops[i]
+        if cop > 0u64 {
+            r.set_slot_corrupt(cop)
+            if cop > r.op_num { r.op_num = cop }
+        }
+    }
+    if config.replica_count > 1u32 {
+        r.status = .Recovering
+        r.rec_nonce = if nonce == 0u64 { 1u64 } else { nonce }
+    } else {
+        // Single-node mode: all intact persisted entries are committed.
+        r.commit_num = r.op_num
+        let _ = r.apply_committed()
+    }
+    r
+}
+
+pub fn Replica.is_primary(this: Replica) -> bool {
+    this.status == .Normal && this.config.primary_for_view(this.view) == this.config.replica_idx
+}
+
+pub fn Replica.primary_idx(this: Replica) -> u32 {
+    this.config.primary_for_view(this.view)
+}
+
+/// Returns whether this replica has any missing or storage-corrupted log slot `<= target_op`.
+pub fn Replica.has_corrupt_or_gap(this: Replica, target_op: u64) -> bool {
+    let limit = if target_op > this.slots.len() { target_op } else { this.slots.len() }
+    for op in 1u64..(limit + 1u64) {
+        if op > this.slots.len() {
+            return true
+        }
+        match this.slots[op - 1u64] {
+            .Present { .. } => {}
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Returns the checksum of entry `op` (or `HASH_ZERO` for `op == 0`), if present and intact.
+pub fn Replica.checksum_at(this: Replica, op: u64) -> Option<wire.Hash128> {
+    if op == 0u64 { return .Some(wire.HASH_ZERO) }
+    if op > this.slots.len() { return .None }
+    match this.slots[op - 1u64] {
+        .Present { entry } => .Some(entry.checksum)
+        _ => .None
+    }
+}
+
+/// Returns the entry at `op` if present and intact.
+pub fn Replica.entry_at(this: Replica, op: u64) -> Option<LogEntry> {
+    if op == 0u64 || op > this.slots.len() { return .None }
+    match this.slots[op - 1u64] {
+        .Present { entry } => .Some(entry.clone_entry())
+        _ => .None
+    }
+}
+
+/// Protocol-Aware Recovery hook: marks local storage slot `op` as corrupted (e.g. disk bit-flip).
+/// Never panics and never truncates committed state; triggers peer repair on next tick/immediately.
+pub fn Replica.mark_corrupt(mut this: Replica, op: u64) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    if op == 0u64 { return actions }
+    this.set_slot_corrupt(op)
+    this.request_repairs(mut actions)
+    actions
+}
+
+/// Returns true if this primary holds a valid quorum read lease at `now_ms`.
+pub fn Replica.has_valid_read_lease(this: Replica, now_ms: u64) -> bool {
+    if !this.is_primary() { return false }
+    if this.config.replica_count == 1u32 { return true }
+    if this.commit_num != this.op_num { return false }
+    if this.has_corrupt_or_gap(this.commit_num) { return false }
+    let fresh = 1u64 // this
+    for i in 0u32..this.config.replica_count {
+        if i != this.config.replica_idx {
+            let last = this.peer_ack_ms[i.to_u64()]
+            if last > 0u64 && now_ms >= last && (now_ms - last) < this.config.lease_ms {
+                fresh = fresh + 1u64
+            }
+        }
+    }
+    fresh >= this.config.quorum()
+}
+
+/// Handles a client request (`Get`, `Put`, `Delete`, `Cas`).
+pub fn Replica.on_client_request(mut this: Replica, req: ClientRequest, now_ms: u64) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    if !this.is_primary() {
+        actions.push(.ReplyClient {
+            reply: ClientReply {
+                client_id: req.client_id,
+                request_num: req.request_num,
+                view: this.view,
+                op: this.commit_num,
+                reply: .NotLeader { leader_hint: this.primary_idx() },
+            },
+        })
+        return actions
+    }
+
+    // Refuse writes/reads if primary itself has an unrepaired corrupt slot.
+    if this.has_corrupt_or_gap(this.op_num) {
+        this.request_repairs(mut actions)
+        actions.push(.ReplyClient {
+            reply: ClientReply {
+                client_id: req.client_id,
+                request_num: req.request_num,
+                view: this.view,
+                op: this.commit_num,
+                reply: .Busy,
+            },
+        })
+        return actions
+    }
+
+    // Exactly-once client session deduplication (for mutating requests with request_num > 0).
+    if req.request_num > 0u64 && !req.cmd.is_read_only() {
+        match this.lookup_session(req.client_id) {
+            .Some(sess) => {
+                if req.request_num == sess.last_req_num {
+                    actions.push(.ReplyClient {
+                        reply: ClientReply {
+                            client_id: req.client_id,
+                            request_num: req.request_num,
+                            view: this.view,
+                            op: sess.last_op,
+                            reply: sess.last_reply.clone_reply(),
+                        },
+                    })
+                    return actions
+                } else if req.request_num < sess.last_req_num {
+                    actions.push(.ReplyClient {
+                        reply: ClientReply {
+                            client_id: req.client_id,
+                            request_num: req.request_num,
+                            view: this.view,
+                            op: sess.last_op,
+                            reply: .Busy,
+                        },
+                    })
+                    return actions
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Linearizable 0-RTT fast-path read when leader holds a fresh quorum lease.
+    if req.cmd.is_read_only() && this.has_valid_read_lease(now_ms) {
+        this.lease_reads_served = this.lease_reads_served + 1u64
+        let rep = this.store.apply(req.cmd)
+        actions.push(.ReplyClient {
+            reply: ClientReply {
+                client_id: req.client_id,
+                request_num: req.request_num,
+                view: this.view,
+                op: this.commit_num,
+                reply: rep,
+            },
+        })
+        return actions
+    }
+
+    // Normal VSR path (also serves as strict quorum read barrier when lease is not active!).
+    let next_op = this.op_num + 1u64
+    let parent = match this.checksum_at(this.op_num) {
+        .Some(h) => h
+        .None => wire.HASH_ZERO
+    }
+    let entry = LogEntry.new(next_op, this.view, parent, req.client_id, req.request_num, req.cmd)
+    this.op_num = next_op
+    this.put_slot_present(entry.clone_entry())
+    actions.push(.PersistEntry { entry: entry.clone_entry() })
+
+    if this.config.replica_count == 1u32 {
+        this.commit_num = next_op
+        this.apply_committed_into(mut actions)
+        return actions
+    }
+
+    this.pending_acks.push(PendingAcks {
+        op: next_op,
+        view: this.view,
+        checksum: entry.checksum,
+        acks: [this.config.replica_idx],
+    })
+    for peer in 0u32..this.config.replica_count {
+        if peer != this.config.replica_idx {
+            actions.push(.Send {
+                to: peer,
+                msg: .Prepare {
+                    shard_id: this.config.shard_id,
+                    view: this.view,
+                    commit_num: this.commit_num,
+                    from: this.config.replica_idx,
+                    entry: entry.clone_entry(),
+                },
+            })
+        }
+    }
+    actions
+}
+
+/// Advances the replica's logical clock to `now_ms`.
+pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    if this.config.replica_count <= 1u32 {
+        return actions
+    }
+
+    // 1. Recovery broadcast while in `.Recovering`.
+    if this.status == .Recovering {
+        if now_ms >= this.last_repair_ms + this.config.repair_interval_ms {
+            this.last_repair_ms = now_ms
+            for peer in 0u32..this.config.replica_count {
+                if peer != this.config.replica_idx {
+                    actions.push(.Send {
+                        to: peer,
+                        msg: .Recovery {
+                            shard_id: this.config.shard_id,
+                            nonce: this.rec_nonce,
+                            from: this.config.replica_idx,
+                        },
+                    })
+                }
+            }
+        }
+        return actions
+    }
+
+    // 2. Periodic PAR repair requests for any corrupt or missing log slots.
+    let repair_target = if this.commit_num > this.op_num { this.commit_num } else { this.op_num }
+    if repair_target > 0u64 && this.has_corrupt_or_gap(repair_target) {
+        if now_ms >= this.last_repair_ms + this.config.repair_interval_ms {
+            this.last_repair_ms = now_ms
+            this.request_repairs(mut actions)
+        }
+    }
+
+    // 3. Primary heartbeats (Commit broadcast) + re-prepare unacked entries.
+    if this.is_primary() {
+        if now_ms >= this.last_heartbeat_ms + this.config.heartbeat_ms {
+            this.last_heartbeat_ms = now_ms
+            let csum = match this.checksum_at(this.commit_num) {
+                .Some(h) => h
+                .None => wire.HASH_ZERO
+            }
+            for peer in 0u32..this.config.replica_count {
+                if peer != this.config.replica_idx {
+                    actions.push(.Send {
+                        to: peer,
+                        msg: .Commit {
+                            shard_id: this.config.shard_id,
+                            view: this.view,
+                            commit_num: this.commit_num,
+                            op_num: this.op_num,
+                            commit_checksum: csum,
+                            from: this.config.replica_idx,
+                        },
+                    })
+                }
+            }
+            // Retransmit any pending uncommitted entries so dropped Prepares never stall progress.
+            for p_idx in 0u64..this.pending_acks.len() {
+                let pa = this.pending_acks[p_idx]
+                if pa.op > this.commit_num && pa.view == this.view {
+                    match this.entry_at(pa.op) {
+                        .Some(ent) => {
+                            for peer in 0u32..this.config.replica_count {
+                                if peer != this.config.replica_idx && !vec_has_u32(pa.acks, peer) {
+                                    actions.push(.Send {
+                                        to: peer,
+                                        msg: .Prepare {
+                                            shard_id: this.config.shard_id,
+                                            view: this.view,
+                                            commit_num: this.commit_num,
+                                            from: this.config.replica_idx,
+                                            entry: ent.clone_entry(),
+                                        },
+                                    })
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        return actions
+    }
+
+    // 4. Backup or ViewChange timeout -> start / advance view change (and retransmit SVC/DVC while in ViewChange!).
+    let elapsed = if now_ms >= this.last_primary_ms { now_ms - this.last_primary_ms } else { 0u64 }
+    if elapsed >= this.config.view_change_timeout_ms {
+        this.start_view_change(this.view + 1u64, now_ms, mut actions)
+    } else if this.status == .ViewChange && now_ms >= this.last_heartbeat_ms + this.config.heartbeat_ms {
+        this.last_heartbeat_ms = now_ms
+        if this.sent_dvc_for_view == this.view {
+            let new_primary = this.config.primary_for_view(this.view)
+            if new_primary != this.config.replica_idx {
+                actions.push(.Send {
+                    to: new_primary,
+                    msg: .DoViewChange {
+                        shard_id: this.config.shard_id,
+                        view: this.view,
+                        old_view: this.normal_view,
+                        op_num: this.op_num,
+                        commit_num: this.commit_num,
+                        from: this.config.replica_idx,
+                        entries: this.collect_intact_entries(),
+                    },
+                })
+            }
+        } else {
+            for peer in 0u32..this.config.replica_count {
+                if peer != this.config.replica_idx {
+                    actions.push(.Send {
+                        to: peer,
+                        msg: .StartViewChange {
+                            shard_id: this.config.shard_id,
+                            view: this.view,
+                            from: this.config.replica_idx,
+                        },
+                    })
+                }
+            }
+        }
+    }
+
+    actions
+}
+
+/// Processes an inbound VSR protocol message at `now_ms`.
+pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    match msg {
+        .Prepare { shard_id, view, commit_num, from, entry } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status == .Recovering || view < this.view { return actions }
+            if !entry.verify_checksum() { return actions }
+            if from != this.config.primary_for_view(view) { return actions }
+
+            if view > this.view || this.status != .Normal {
+                this.adopt_view(view, now_ms)
+            }
+            this.last_primary_ms = now_ms
+
+            // Install entry (updating op_num); verify chain continuity.
+            if entry.op > 0u64 {
+                this.put_slot_present(entry.clone_entry())
+                if entry.op > this.op_num { this.op_num = entry.op }
+                actions.push(.PersistEntry { entry: entry.clone_entry() })
+
+                // Check if predecessor is missing or corrupt -> request PAR repair.
+                let chain_ok = if entry.op == 1u64 {
+                    entry.parent == wire.HASH_ZERO
+                } else {
+                    match this.checksum_at(entry.op - 1u64) {
+                        .Some(prev_h) => prev_h == entry.parent
+                        .None => false
+                    }
+                }
+                if !chain_ok {
+                    this.request_repairs(mut actions)
+                } else {
+                    actions.push(.Send {
+                        to: from,
+                        msg: .PrepareOk {
+                            shard_id: this.config.shard_id,
+                            view: this.view,
+                            op: entry.op,
+                            checksum: entry.checksum,
+                            from: this.config.replica_idx,
+                        },
+                    })
+                }
+            }
+
+            if commit_num > this.commit_num {
+                this.commit_num = commit_num
+                if this.commit_num > this.op_num {
+                    this.op_num = this.commit_num
+                    this.request_repairs(mut actions)
+                }
+                this.apply_committed_into(mut actions)
+            }
+        }
+
+        .PrepareOk { shard_id, view, op, checksum, from } => {
+            if shard_id != this.config.shard_id { return actions }
+            if !this.is_primary() || view != this.view { return actions }
+            if from < this.config.replica_count {
+                this.peer_ack_ms[from.to_u64()] = now_ms
+            }
+            let quorum = this.config.quorum()
+            let new_commit = this.commit_num
+            for i in 0u64..this.pending_acks.len() {
+                if this.pending_acks[i].op == op && this.pending_acks[i].view == view && this.pending_acks[i].checksum == checksum {
+                    if !vec_has_u32(this.pending_acks[i].acks, from) {
+                        this.pending_acks[i].acks.push(from)
+                    }
+                    if this.pending_acks[i].acks.len() >= quorum && op > new_commit {
+                        new_commit = op
+                    }
+                }
+            }
+            if new_commit > this.commit_num && !this.has_corrupt_or_gap(new_commit) {
+                this.commit_num = new_commit
+                this.apply_committed_into(mut actions)
+                this.prune_committed_acks()
+                let csum = match this.checksum_at(this.commit_num) {
+                    .Some(h) => h
+                    .None => wire.HASH_ZERO
+                }
+                for peer in 0u32..this.config.replica_count {
+                    if peer != this.config.replica_idx {
+                        actions.push(.Send {
+                            to: peer,
+                            msg: .Commit {
+                                shard_id: this.config.shard_id,
+                                view: this.view,
+                                commit_num: this.commit_num,
+                                op_num: this.op_num,
+                                commit_checksum: csum,
+                                from: this.config.replica_idx,
+                            },
+                        })
+                    }
+                }
+            }
+        }
+
+        .Commit { shard_id, view, commit_num, op_num, commit_checksum, from } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status == .Recovering || view < this.view { return actions }
+            if from != this.config.primary_for_view(view) { return actions }
+
+            if view > this.view {
+                this.adopt_view(view, now_ms)
+            }
+            if this.status == .Normal {
+                this.last_primary_ms = now_ms
+                if op_num > this.op_num {
+                    this.op_num = op_num
+                }
+                if commit_num > this.commit_num {
+                    this.commit_num = commit_num
+                }
+                // PAR: verify our committed entry matches primary's commit_checksum!
+                if commit_num > 0u64 && !commit_checksum.is_zero() {
+                    match this.checksum_at(commit_num) {
+                        .Some(local_h) => {
+                            if local_h != commit_checksum {
+                                // Divergent or corrupted slot -> mark corrupt and repair from peers!
+                                this.set_slot_corrupt(commit_num)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                if this.has_corrupt_or_gap(this.op_num) {
+                    this.request_repairs(mut actions)
+                }
+                this.apply_committed_into(mut actions)
+                actions.push(.Send {
+                    to: from,
+                    msg: .HeartbeatOk {
+                        shard_id: this.config.shard_id,
+                        view: this.view,
+                        op_num: this.op_num,
+                        commit_num: this.commit_num,
+                        from: this.config.replica_idx,
+                    },
+                })
+            }
+        }
+
+        .HeartbeatOk { shard_id, view, from, .. } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.is_primary() && view == this.view && from < this.config.replica_count {
+                this.peer_ack_ms[from.to_u64()] = now_ms
+            }
+        }
+
+        .StartViewChange { shard_id, view, from } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status == .Recovering || view < this.view { return actions }
+            if view > this.view {
+                this.start_view_change(view, now_ms, mut actions)
+            }
+            if this.status == .ViewChange && view == this.view {
+                if !vec_has_u32(this.svc_votes, from) {
+                    this.svc_votes.push(from)
+                }
+                if this.svc_votes.len() >= this.config.quorum() && this.sent_dvc_for_view < this.view {
+                    this.sent_dvc_for_view = this.view
+                    let new_primary = this.config.primary_for_view(this.view)
+                    let log_entries = this.collect_intact_entries()
+                    let dvc = Msg.DoViewChange {
+                        shard_id: this.config.shard_id,
+                        view: this.view,
+                        old_view: this.normal_view,
+                        op_num: this.op_num,
+                        commit_num: this.commit_num,
+                        from: this.config.replica_idx,
+                        entries: log_entries,
+                    }
+                    if new_primary == this.config.replica_idx {
+                        let inner = this.on_message(dvc, now_ms)
+                        for i in 0u64..inner.len() { actions.push(inner[i].clone()) }
+                    } else {
+                        actions.push(.Send { to: new_primary, msg: dvc })
+                    }
+                }
+            }
+        }
+
+        .DoViewChange { shard_id, view, old_view, op_num, commit_num, from, entries } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status == .Recovering || view < this.view { return actions }
+            if this.config.primary_for_view(view) != this.config.replica_idx { return actions }
+
+            if view > this.view {
+                this.start_view_change(view, now_ms, mut actions)
+            }
+            if this.status != .ViewChange || view != this.view { return actions }
+
+            // Record unique DVC per sender.
+            let seen = false
+            for i in 0u64..this.dvc_records.len() {
+                if this.dvc_records[i].from == from { seen = true }
+            }
+            if !seen {
+                this.dvc_records.push(DoViewChangeRecord {
+                    from,
+                    old_view,
+                    op_num,
+                    commit_num,
+                    entries: clone_entry_vec(entries),
+                })
+            }
+
+            if this.dvc_records.len() >= this.config.quorum() {
+                // VSR selection rule: pick highest (old_view, op_num), and highest commit_num across all DVCs.
+                let best_idx = 0u64
+                let max_commit = this.commit_num
+                for i in 0u64..this.dvc_records.len() {
+                    let rec = this.dvc_records[i]
+                    if rec.commit_num > max_commit { max_commit = rec.commit_num }
+                    let best = this.dvc_records[best_idx]
+                    if rec.old_view > best.old_view || (rec.old_view == best.old_view && rec.op_num > best.op_num) {
+                        best_idx = i
+                    }
+                }
+
+                let winner_op = this.dvc_records[best_idx].op_num
+                let winner_entries = clone_entry_vec(this.dvc_records[best_idx].entries)
+                // Re-stamp winner entries and merge any intact entries from other DVCs to survive partial corruption!
+                this.install_log_from_entries(winner_op, winner_entries, mut actions)
+                for i in 0u64..this.dvc_records.len() {
+                    if i != best_idx {
+                        this.heal_gaps_from(this.dvc_records[i].entries, mut actions)
+                    }
+                }
+
+                this.status = .Normal
+                this.normal_view = this.view
+                this.commit_num = if max_commit > this.op_num { this.op_num } else { max_commit }
+                this.last_primary_ms = now_ms
+                this.last_heartbeat_ms = now_ms
+                this.pending_acks = []
+                // Reset peer leases until backups acknowledge the new view!
+                for i in 0u32..this.config.replica_count {
+                    this.peer_ack_ms[i.to_u64()] = 0u64
+                }
+
+                // Re-create pending acks for uncommitted tail ops in new view.
+                let full_log = this.collect_intact_entries()
+                for op in (this.commit_num + 1u64)..(this.op_num + 1u64) {
+                    match this.checksum_at(op) {
+                        .Some(csum) => {
+                            this.pending_acks.push(PendingAcks {
+                                op,
+                                view: this.view,
+                                checksum: csum,
+                                acks: [this.config.replica_idx],
+                            })
+                        }
+                        .None => {}
+                    }
+                }
+
+                this.apply_committed_into(mut actions)
+
+                // Broadcast StartView to all backups.
+                for peer in 0u32..this.config.replica_count {
+                    if peer != this.config.replica_idx {
+                        actions.push(.Send {
+                            to: peer,
+                            msg: .StartView {
+                                shard_id: this.config.shard_id,
+                                view: this.view,
+                                op_num: this.op_num,
+                                commit_num: this.commit_num,
+                                from: this.config.replica_idx,
+                                entries: clone_entry_vec(full_log),
+                            },
+                        })
+                    }
+                }
+            }
+        }
+
+        .StartView { shard_id, view, op_num, commit_num, from, entries } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status == .Recovering || view < this.view { return actions }
+            if from != this.config.primary_for_view(view) { return actions }
+
+            this.adopt_view(view, now_ms)
+            this.install_log_from_entries(op_num, entries, mut actions)
+            if commit_num > this.commit_num {
+                this.commit_num = commit_num
+            }
+            this.apply_committed_into(mut actions)
+
+            // Acknowledge any uncommitted tail entries so the new primary can commit them.
+            for op in (this.commit_num + 1u64)..(this.op_num + 1u64) {
+                match this.checksum_at(op) {
+                    .Some(csum) => {
+                        actions.push(.Send {
+                            to: from,
+                            msg: .PrepareOk {
+                                shard_id: this.config.shard_id,
+                                view: this.view,
+                                op,
+                                checksum: csum,
+                                from: this.config.replica_idx,
+                            },
+                        })
+                    }
+                    .None => {}
+                }
+            }
+            actions.push(.Send {
+                to: from,
+                msg: .HeartbeatOk {
+                    shard_id: this.config.shard_id,
+                    view: this.view,
+                    op_num: this.op_num,
+                    commit_num: this.commit_num,
+                    from: this.config.replica_idx,
+                },
+            })
+        }
+
+        .RequestPrepare { shard_id, op, from, .. } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status != .Normal { return actions }
+            match this.entry_at(op) {
+                .Some(ent) => {
+                    if ent.verify_checksum() {
+                        actions.push(.Send {
+                            to: from,
+                            msg: .RepairPrepare {
+                                shard_id: this.config.shard_id,
+                                view: this.view,
+                                from: this.config.replica_idx,
+                                entry: ent,
+                            },
+                        })
+                    }
+                }
+                .None => {}
+            }
+        }
+
+        .RepairPrepare { shard_id, entry, .. } => {
+            if shard_id != this.config.shard_id { return actions }
+            if entry.op == 0u64 || !entry.verify_checksum() { return actions }
+            let was_broken = if entry.op <= this.slots.len() {
+                match this.slots[entry.op - 1u64] {
+                    .Present { entry: existing } => existing.checksum != entry.checksum
+                    _ => true
+                }
+            } else {
+                true
+            }
+            if was_broken {
+                this.put_slot_present(entry.clone_entry())
+                if entry.op > this.op_num { this.op_num = entry.op }
+                this.par_repairs_completed = this.par_repairs_completed + 1u64
+                actions.push(.PersistEntry { entry: entry.clone_entry() })
+                this.apply_committed_into(mut actions)
+                // If we are a backup and this repaired an uncommitted entry, send PrepareOk to primary.
+                if this.status == .Normal && !this.is_primary() {
+                    actions.push(.Send {
+                        to: this.primary_idx(),
+                        msg: .PrepareOk {
+                            shard_id: this.config.shard_id,
+                            view: this.view,
+                            op: entry.op,
+                            checksum: entry.checksum,
+                            from: this.config.replica_idx,
+                        },
+                    })
+                }
+            }
+        }
+
+        .Recovery { shard_id, nonce, from } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status != .Normal { return actions }
+            let primary_now = this.is_primary()
+            let entries: Vec<LogEntry> = if primary_now { this.collect_intact_entries() } else { [] }
+            actions.push(.Send {
+                to: from,
+                msg: .RecoveryResponse {
+                    shard_id: this.config.shard_id,
+                    view: this.view,
+                    nonce,
+                    is_primary: primary_now,
+                    op_num: this.op_num,
+                    commit_num: this.commit_num,
+                    from: this.config.replica_idx,
+                    entries,
+                },
+            })
+        }
+
+        .RecoveryResponse { shard_id, view, nonce, is_primary, op_num, commit_num, from, entries } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.status != .Recovering || nonce != this.rec_nonce { return actions }
+            let seen = false
+            for i in 0u64..this.rec_records.len() {
+                if this.rec_records[i].from == from { seen = true }
+            }
+            if !seen {
+                this.rec_records.push(RecoveryRecord {
+                    from,
+                    view,
+                    is_primary,
+                    op_num,
+                    commit_num,
+                    entries: clone_entry_vec(entries),
+                })
+            }
+            // Wait for f+1 responses including the primary of the highest observed view.
+            if this.rec_records.len() >= this.config.quorum() {
+                let max_v = 0u64
+                for i in 0u64..this.rec_records.len() {
+                    if this.rec_records[i].view > max_v { max_v = this.rec_records[i].view }
+                }
+                let primary_rec: Option<u64> = .None
+                for i in 0u64..this.rec_records.len() {
+                    if this.rec_records[i].view == max_v && this.rec_records[i].is_primary {
+                        primary_rec = .Some(i)
+                        break
+                    }
+                }
+                match primary_rec {
+                    .Some(pi) => {
+                        let p = this.rec_records[pi]
+                        this.adopt_view(p.view, now_ms)
+                        this.install_log_from_entries(p.op_num, clone_entry_vec(p.entries), mut actions)
+                        this.commit_num = p.commit_num
+                        this.rec_records = []
+                        this.apply_committed_into(mut actions)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    actions
+}
+
+/// Encodes a `Msg` into binary wire bytes.
+pub fn encode_msg(msg: Msg) -> Vec<u8> {
+    let w = wire.Writer.new()
+    match msg {
+        .Prepare { shard_id, view, commit_num, from, entry } => {
+            w.put_u8(1u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(commit_num)
+            w.put_u32_le(from)
+            encode_log_entry(mut w, entry)
+        }
+        .PrepareOk { shard_id, view, op, checksum, from } => {
+            w.put_u8(2u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(op)
+            w.put_hash128(checksum)
+            w.put_u32_le(from)
+        }
+        .Commit { shard_id, view, commit_num, op_num, commit_checksum, from } => {
+            w.put_u8(3u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(commit_num)
+            w.put_u64_le(op_num)
+            w.put_hash128(commit_checksum)
+            w.put_u32_le(from)
+        }
+        .HeartbeatOk { shard_id, view, op_num, commit_num, from } => {
+            w.put_u8(4u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(op_num)
+            w.put_u64_le(commit_num)
+            w.put_u32_le(from)
+        }
+        .StartViewChange { shard_id, view, from } => {
+            w.put_u8(5u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u32_le(from)
+        }
+        .DoViewChange { shard_id, view, old_view, op_num, commit_num, from, entries } => {
+            w.put_u8(6u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(old_view)
+            w.put_u64_le(op_num)
+            w.put_u64_le(commit_num)
+            w.put_u32_le(from)
+            encode_entry_vec(mut w, entries)
+        }
+        .StartView { shard_id, view, op_num, commit_num, from, entries } => {
+            w.put_u8(7u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(op_num)
+            w.put_u64_le(commit_num)
+            w.put_u32_le(from)
+            encode_entry_vec(mut w, entries)
+        }
+        .RequestPrepare { shard_id, view, op, from } => {
+            w.put_u8(8u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(op)
+            w.put_u32_le(from)
+        }
+        .RepairPrepare { shard_id, view, from, entry } => {
+            w.put_u8(9u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u32_le(from)
+            encode_log_entry(mut w, entry)
+        }
+        .Recovery { shard_id, nonce, from } => {
+            w.put_u8(10u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(nonce)
+            w.put_u32_le(from)
+        }
+        .RecoveryResponse { shard_id, view, nonce, is_primary, op_num, commit_num, from, entries } => {
+            w.put_u8(11u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(nonce)
+            w.put_bool(is_primary)
+            w.put_u64_le(op_num)
+            w.put_u64_le(commit_num)
+            w.put_u32_le(from)
+            encode_entry_vec(mut w, entries)
+        }
+    }
+    w.into_bytes()
+}
+
+/// Decodes binary wire bytes into a `Msg`.
+pub fn decode_msg(data: [u8]) -> Msg fails { wire.Error } {
+    let r = wire.Reader.new(data)
+    let tag = r.read_u8()?
+    if tag == 1u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let commit_num = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let entry = decode_log_entry(mut r)?
+        .Prepare { shard_id, view, commit_num, from, entry }
+    } else if tag == 2u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let op = r.read_u64_le()?
+        let checksum = r.read_hash128()?
+        let from = r.read_u32_le()?
+        .PrepareOk { shard_id, view, op, checksum, from }
+    } else if tag == 3u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let commit_num = r.read_u64_le()?
+        let op_num = r.read_u64_le()?
+        let commit_checksum = r.read_hash128()?
+        let from = r.read_u32_le()?
+        .Commit { shard_id, view, commit_num, op_num, commit_checksum, from }
+    } else if tag == 4u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let op_num = r.read_u64_le()?
+        let commit_num = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        .HeartbeatOk { shard_id, view, op_num, commit_num, from }
+    } else if tag == 5u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        .StartViewChange { shard_id, view, from }
+    } else if tag == 6u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let old_view = r.read_u64_le()?
+        let op_num = r.read_u64_le()?
+        let commit_num = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let entries = decode_entry_vec(mut r)?
+        .DoViewChange { shard_id, view, old_view, op_num, commit_num, from, entries }
+    } else if tag == 7u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let op_num = r.read_u64_le()?
+        let commit_num = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let entries = decode_entry_vec(mut r)?
+        .StartView { shard_id, view, op_num, commit_num, from, entries }
+    } else if tag == 8u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let op = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        .RequestPrepare { shard_id, view, op, from }
+    } else if tag == 9u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let entry = decode_log_entry(mut r)?
+        .RepairPrepare { shard_id, view, from, entry }
+    } else if tag == 10u8 {
+        let shard_id = r.read_u32_le()?
+        let nonce = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        .Recovery { shard_id, nonce, from }
+    } else if tag == 11u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let nonce = r.read_u64_le()?
+        let is_primary = r.read_bool()?
+        let op_num = r.read_u64_le()?
+        let commit_num = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let entries = decode_entry_vec(mut r)?
+        .RecoveryResponse { shard_id, view, nonce, is_primary, op_num, commit_num, from, entries }
+    } else {
+        fail wire.Error.InvalidTag
+    }
+}
+
+priv fn encode_entry_vec(mut w: wire.Writer, entries: Vec<LogEntry>) {
+    w.put_u32_le(entries.len().to_u32())
+    for i in 0u64..entries.len() {
+        encode_log_entry(mut w, entries[i].clone_entry())
+    }
+}
+
+priv fn decode_entry_vec(mut r: wire.Reader) -> Vec<LogEntry> fails { wire.Error } {
+    let n = r.read_u32_le()?.to_u64()
+    if n > 1_000_000u64 { fail wire.Error.PayloadTooLarge }
+    let out: Vec<LogEntry> = Vec.with_capacity(n)
+    for _ in 0u64..n {
+        out.push(decode_log_entry(mut r)?)
+    }
+    out
+}
+
+priv fn clone_entry_vec(entries: Vec<LogEntry>) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        out.push(entries[i].clone_entry())
+    }
+    out
+}
+
+priv fn Replica.adopt_view(mut this: Replica, new_view: u64, now_ms: u64) {
+    this.view = new_view
+    this.normal_view = new_view
+    this.status = .Normal
+    this.last_primary_ms = now_ms
+    this.svc_votes = []
+    this.dvc_records = []
+    this.pending_acks = []
+    for i in 0u32..this.config.replica_count {
+        this.peer_ack_ms[i.to_u64()] = 0u64
+    }
+}
+
+priv fn Replica.start_view_change(mut this: Replica, new_view: u64, now_ms: u64, mut actions: Vec<Action>) {
+    this.view = new_view
+    this.status = .ViewChange
+    this.last_primary_ms = now_ms
+    this.svc_votes = [this.config.replica_idx]
+    this.dvc_records = []
+    this.pending_acks = []
+    for peer in 0u32..this.config.replica_count {
+        if peer != this.config.replica_idx {
+            actions.push(.Send {
+                to: peer,
+                msg: .StartViewChange {
+                    shard_id: this.config.shard_id,
+                    view: this.view,
+                    from: this.config.replica_idx,
+                },
+            })
+        }
+    }
+}
+
+priv fn Replica.put_slot_present(mut this: Replica, entry: LogEntry) {
+    if entry.op == 0u64 { return }
+    let op = entry.op
+    if this.slots.len() < op {
+        this.slots.reserve(op - this.slots.len())
+        while this.slots.len() < op {
+            this.slots.push(.Empty)
+        }
+    }
+    this.slots[op - 1u64] = .Present { entry: entry.clone() }
+}
+
+priv fn Replica.set_slot_corrupt(mut this: Replica, op: u64) {
+    if op == 0u64 { return }
+    if this.slots.len() < op {
+        this.slots.reserve(op - this.slots.len())
+        while this.slots.len() < op {
+            this.slots.push(.Empty)
+        }
+    }
+    this.slots[op - 1u64] = .Corrupt { op }
+}
+
+priv fn Replica.install_log_from_entries(mut this: Replica, target_op: u64, entries: Vec<LogEntry>, mut actions: Vec<Action>) {
+    // Truncate uncommitted tail beyond target_op if adopting a shorter canonical view log.
+    if target_op < this.slots.len() && target_op >= this.commit_num {
+        let kept: Vec<SlotState> = Vec.with_capacity(target_op)
+        for i in 0u64..target_op {
+            kept.push(clone_slot(this.slots[i]))
+        }
+        this.slots = kept
+    }
+    this.op_num = target_op
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone_entry()
+        if e.op > 0u64 && e.op <= target_op && e.verify_checksum() {
+            let needs_persist = match this.checksum_at(e.op) {
+                .Some(h) => h != e.checksum
+                .None => true
+            }
+            if needs_persist {
+                this.put_slot_present(e.clone_entry())
+                actions.push(.PersistEntry { entry: e })
+            }
+        }
+    }
+}
+
+priv fn Replica.heal_gaps_from(mut this: Replica, entries: Vec<LogEntry>, mut actions: Vec<Action>) {
+    for i in 0u64..entries.len() {
+        let e = entries[i].clone_entry()
+        if e.op > 0u64 && e.op <= this.op_num && e.verify_checksum() {
+            match this.checksum_at(e.op) {
+                .None => {
+                    this.put_slot_present(e.clone_entry())
+                    this.par_repairs_completed = this.par_repairs_completed + 1u64
+                    actions.push(.PersistEntry { entry: e })
+                }
+                .Some(_) => {}
+            }
+        }
+    }
+}
+
+priv fn Replica.collect_intact_entries(this: Replica) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    for i in 0u64..this.slots.len() {
+        match this.slots[i] {
+            .Present { entry } => out.push(entry.clone_entry())
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn Replica.request_repairs(this: Replica, mut actions: Vec<Action>) {
+    let target = if this.commit_num > this.op_num { this.commit_num } else { this.op_num }
+    if target == 0u64 { return }
+    let requested = 0u64
+    for op in 1u64..(target + 1u64) {
+        let broken = if op > this.slots.len() {
+            true
+        } else {
+            match this.slots[op - 1u64] {
+                .Present { .. } => false
+                _ => true
+            }
+        }
+        if broken {
+            for peer in 0u32..this.config.replica_count {
+                if peer != this.config.replica_idx {
+                    actions.push(.Send {
+                        to: peer,
+                        msg: .RequestPrepare {
+                            shard_id: this.config.shard_id,
+                            view: this.view,
+                            op,
+                            from: this.config.replica_idx,
+                        },
+                    })
+                }
+            }
+            requested = requested + 1u64
+            if requested >= 8u64 { break }
+        }
+    }
+}
+
+priv fn Replica.apply_committed(mut this: Replica) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    this.apply_committed_into(mut actions)
+    actions
+}
+
+priv fn Replica.apply_committed_into(mut this: Replica, mut actions: Vec<Action>) {
+    while this.last_applied < this.commit_num {
+        let next_op = this.last_applied + 1u64
+        match this.entry_at(next_op) {
+            .Some(ent) => {
+                // Verify hash-chain continuity before applying!
+                let chain_ok = if next_op == 1u64 {
+                    ent.parent == wire.HASH_ZERO
+                } else {
+                    match this.checksum_at(next_op - 1u64) {
+                        .Some(prev_h) => prev_h == ent.parent
+                        .None => false
+                    }
+                }
+                if !chain_ok || !ent.verify_checksum() {
+                    this.set_slot_corrupt(next_op)
+                    break
+                }
+                let rep = this.store.apply(ent.cmd.clone_cmd())
+                this.last_applied = next_op
+                if ent.client_id > 0u64 && ent.request_num > 0u64 && !ent.cmd.is_read_only() {
+                    this.record_session(ent.client_id, ent.request_num, next_op, rep.clone_reply())
+                }
+                if this.is_primary() && ent.client_id > 0u64 {
+                    actions.push(.ReplyClient {
+                        reply: ClientReply {
+                            client_id: ent.client_id,
+                            request_num: ent.request_num,
+                            view: this.view,
+                            op: next_op,
+                            reply: rep,
+                        },
+                    })
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn Replica.lookup_session(this: Replica, client_id: u64) -> Option<ClientSession> {
+    for i in 0u64..this.sessions.len() {
+        if this.sessions[i].client_id == client_id {
+            let s = this.sessions[i]
+            return .Some(ClientSession {
+                client_id: s.client_id,
+                last_req_num: s.last_req_num,
+                last_op: s.last_op,
+                last_reply: s.last_reply.clone_reply(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn Replica.record_session(mut this: Replica, client_id: u64, req_num: u64, op: u64, reply: Reply) {
+    for i in 0u64..this.sessions.len() {
+        if this.sessions[i].client_id == client_id {
+            this.sessions[i].last_req_num = req_num
+            this.sessions[i].last_op = op
+            this.sessions[i].last_reply = reply.clone()
+            return
+        }
+    }
+    this.sessions.push(ClientSession {
+        client_id,
+        last_req_num: req_num,
+        last_op: op,
+        last_reply: reply.clone(),
+    })
+}
+
+priv fn Replica.prune_committed_acks(mut this: Replica) {
+    let kept: Vec<PendingAcks> = []
+    for i in 0u64..this.pending_acks.len() {
+        if this.pending_acks[i].op > this.commit_num {
+            kept.push(this.pending_acks[i].clone())
+        }
+    }
+    this.pending_acks = kept
+}
+
+priv fn clone_slot(s: SlotState) -> SlotState {
+    match s {
+        .Empty => .Empty
+        .Present { entry } => .Present { entry: entry.clone_entry() }
+        .Corrupt { op } => .Corrupt { op }
+    }
+}
+
+priv fn vec_has_u32(xs: Vec<u32>, v: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}

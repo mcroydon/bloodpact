@@ -1,0 +1,9 @@
+/target/
+/.blood/
+.DS_Store
+*.wal
+*.snap
+*.tmp
+jepsen/store/
+jepsen/target/
+jepsen/histories/*.edn

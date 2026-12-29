@@ -1,0 +1,15 @@
+/// Static virtual-shard Multi-VSR multiplexer (`S` fixed shards, Cassandra/Ceph PG style).
+///
+/// Maps keys deterministically via `blake3_128(key) % num_shards` and spreads primary leadership
+/// across all physical cluster nodes via rotating shard primaries `(shard_id + view) % replica_count`.
+Package {
+    name: "multivsr"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "vsr", caps: [] }
+    ]
+    caps: []
+    test_caps: []
+}

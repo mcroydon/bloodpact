@@ -1,0 +1,154 @@
+/// Static virtual-shard Multi-VSR router (`caps: []`, zero `unsafe`).
+///
+/// Decouples logical VSR consensus groups (`0..num_shards`) from physical nodes:
+/// - Keys hash deterministically to a virtual shard (`shard_for_key(key, num_shards)`).
+/// - Each shard runs an independent `vsr.Replica` with rotating primary `(shard_id + view) % replica_count`,
+///   so write/CAS throughput scales horizontally across every node with zero dynamic shard-splitting complexity.
+namespace multivsr;
+
+/// Deterministically maps a key (or bucket name) to its virtual shard ID `0..num_shards`.
+pub fn shard_for_key(key: str, num_shards: u32) -> u32 {
+    if num_shards <= 1u32 { return 0u32 }
+    let h = wire.blake3_128(std.bytes.of_str(key))
+    (h.lo % num_shards.to_u64()).to_u32()
+}
+
+/// Extracts the routing key for a `vsr.Command` (empty string -> shard 0).
+pub fn shard_for_command(cmd: vsr.Command, num_shards: u32) -> u32 {
+    match cmd {
+        .Noop => 0u32
+        .Get { key } => shard_for_key(key, num_shards)
+        .Put { key, .. } => shard_for_key(key, num_shards)
+        .Delete { key } => shard_for_key(key, num_shards)
+        .Cas { key, .. } => shard_for_key(key, num_shards)
+    }
+}
+
+/// Extracts `shard_id` from any `vsr.Msg`.
+pub fn msg_shard_id(msg: vsr.Msg) -> u32 {
+    match msg {
+        .Prepare { shard_id, .. } => shard_id
+        .PrepareOk { shard_id, .. } => shard_id
+        .Commit { shard_id, .. } => shard_id
+        .HeartbeatOk { shard_id, .. } => shard_id
+        .StartViewChange { shard_id, .. } => shard_id
+        .DoViewChange { shard_id, .. } => shard_id
+        .StartView { shard_id, .. } => shard_id
+        .RequestPrepare { shard_id, .. } => shard_id
+        .RepairPrepare { shard_id, .. } => shard_id
+        .Recovery { shard_id, .. } => shard_id
+        .RecoveryResponse { shard_id, .. } => shard_id
+    }
+}
+
+/// Action tagged with its originating `shard_id`.
+pub struct ShardAction {
+    pub shard_id: u32
+    pub action: vsr.Action
+}
+
+/// Multi-VSR host running `num_shards` independent VSR+PAR groups on one physical node.
+pub struct Node {
+    pub replica_idx: u32
+    pub replica_count: u32
+    pub num_shards: u32
+    pub shards: Vec<vsr.Replica>
+}
+
+pub fn Node.new(replica_idx: u32, replica_count: u32, num_shards: u32) -> Node {
+    let s = if num_shards == 0u32 { 1u32 } else { num_shards }
+    let shards: Vec<vsr.Replica> = Vec.with_capacity(s.to_u64())
+    for sid in 0u32..s {
+        shards.push(vsr.Replica.new(vsr.Config.default(sid, replica_idx, replica_count)))
+    }
+    Node { replica_idx, replica_count, num_shards: s, shards }
+}
+
+/// Routes a client request directly to its owning virtual shard.
+pub fn Node.on_client_request(mut this: Node, req: vsr.ClientRequest, now_ms: u64) -> Vec<ShardAction> {
+    let sid = shard_for_command(req.cmd.clone_cmd(), this.num_shards)
+    let raw = this.shards[sid.to_u64()].on_client_request(req, now_ms)
+    wrap_actions(sid, raw)
+}
+
+/// Routes an inbound VSR message to its target virtual shard.
+pub fn Node.on_message(mut this: Node, msg: vsr.Msg, now_ms: u64) -> Vec<ShardAction> {
+    let sid = msg_shard_id(msg)
+    if sid >= this.num_shards {
+        return []
+    }
+    let raw = this.shards[sid.to_u64()].on_message(msg, now_ms)
+    wrap_actions(sid, raw)
+}
+
+/// Ticks all virtual shards on this node.
+pub fn Node.tick(mut this: Node, now_ms: u64) -> Vec<ShardAction> {
+    let out: Vec<ShardAction> = []
+    for sid in 0u32..this.num_shards {
+        let raw = this.shards[sid.to_u64()].tick(now_ms)
+        for i in 0u64..raw.len() {
+            out.push(ShardAction { shard_id: sid, action: raw[i].clone() })
+        }
+    }
+    out
+}
+
+/// Returns how many shards this physical node currently leads as primary.
+pub fn Node.primary_shard_count(this: Node) -> u64 {
+    let n = 0u64
+    for i in 0u64..this.shards.len() {
+        if this.shards[i].is_primary() {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Returns the current primary node index for `key`.
+pub fn Node.primary_for_key(this: Node, key: str) -> u32 {
+    let sid = shard_for_key(key, this.num_shards)
+    this.shards[sid.to_u64()].primary_idx()
+}
+
+/// Lists matching prefix entries across ALL shards (sorted by key) for S3 `ListObjectsV2` support.
+pub fn Node.list_prefix_all(this: Node, prefix: str, limit: u64) -> Vec<vsr.KvPair> {
+    let merged: Vec<vsr.KvPair> = []
+    for sid in 0u64..this.shards.len() {
+        let part = this.shards[sid].store.list_prefix(prefix, 0u64)
+        for i in 0u64..part.len() {
+            merged.push(part[i].clone())
+        }
+    }
+    // Insertion sort merged entries lexicographically by key.
+    for i in 1u64..merged.len() {
+        let j = i
+        while j > 0u64 && merged[j].key < merged[j - 1u64].key {
+            let tmp_k = merged[j - 1u64].key.clone()
+            let tmp_v = wire.clone_bytes(merged[j - 1u64].value)
+            merged[j - 1u64].key = merged[j].key.clone()
+            merged[j - 1u64].value = wire.clone_bytes(merged[j].value)
+            merged[j].key = tmp_k
+            merged[j].value = tmp_v
+            j = j - 1u64
+        }
+    }
+    if limit > 0u64 && merged.len() > limit {
+        let trimmed: Vec<vsr.KvPair> = Vec.with_capacity(limit)
+        for i in 0u64..limit {
+            trimmed.push(vsr.KvPair {
+                key: merged[i].key.clone(),
+                value: wire.clone_bytes(merged[i].value),
+            })
+        }
+        return trimmed
+    }
+    merged
+}
+
+priv fn wrap_actions(sid: u32, raw: Vec<vsr.Action>) -> Vec<ShardAction> {
+    let out: Vec<ShardAction> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        out.push(ShardAction { shard_id: sid, action: raw[i].clone() })
+    }
+    out
+}

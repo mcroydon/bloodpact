@@ -1,0 +1,15 @@
+/// Crash-safe, CRC32 + BLAKE3 checksummed write-ahead log for `bloodpact` VSR + PAR.
+///
+/// Surfaces corrupted sectors explicitly as `LoadResult.corrupt_ops` rather than panicking
+/// or truncating committed history, enabling Protocol-Aware Recovery (PAR) from healthy peers.
+Package {
+    name: "wal"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "wire", caps: [] }
+        Dep { name: "vsr", caps: [] }
+    ]
+    caps: [.Fs]
+    test_caps: [.Fs]
+}

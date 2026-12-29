@@ -1,0 +1,170 @@
+/// `bloodpact` CLI & live VSR + PAR + SWIM/Lifeguard cluster node.
+///
+/// Usage:
+///   bloodpact node --id 0 --http 127.0.0.1:8101 --peer 127.0.0.1:7101 \
+///     --peers 0=127.0.0.1:7101,1=127.0.0.1:7102,2=127.0.0.1:7103 \
+///     --http-peers 0=127.0.0.1:8101,1=127.0.0.1:8102,2=127.0.0.1:8103 \
+///     --data ./data/n0 --shards 1 [--no-sync]
+namespace bloodpact;
+
+priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
+    let b = std.bytes.of_str(addr)
+    let colon: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == 58u8 { colon = .Some(i) }
+    }
+    match colon {
+        .Some(ci) => {
+            if ci == 0u64 || ci + 1u64 >= b.len() { return .None }
+            let host = std.text.from_utf8_lossy(b[0u64..ci])
+            let port_s = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+            let p = try { std.num.parse_u64(port_s)? } catch {
+                std.Malformed { .. } => return .None
+                std.Overflow { .. } => return .None
+            }
+            if p == 0u64 || p > 65535u64 { return .None }
+            .Some((host, p.to_u16()))
+        }
+        .None => .None
+    }
+}
+
+priv fn parse_peers_list(peers_arg: str, http_peers_arg: str) -> Vec<node.PeerEndpoint> {
+    let out: Vec<node.PeerEndpoint> = []
+    if peers_arg.is_empty() { return out }
+    let items = peers_arg.split(",")
+    let hitems = if http_peers_arg.is_empty() { [] } else { http_peers_arg.split(",") }
+    for i in 0u64..items.len() {
+        let eq = items[i].split("=")
+        if eq.len() == 2u64 {
+            let pid = (try { std.num.parse_u64(eq[0])? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }).to_u32()
+            match parse_host_port(eq[1]) {
+                .Some((phost, pport)) => {
+                    let haddr = ""
+                    for hi in 0u64..hitems.len() {
+                        let heq = hitems[hi].split("=")
+                        if heq.len() == 2u64 && heq[0] == eq[0] {
+                            haddr = heq[1].clone()
+                            break
+                        }
+                    }
+                    out.push(node.PeerEndpoint {
+                        id: pid,
+                        peer_host: phost,
+                        peer_port: pport,
+                        http_addr: haddr,
+                    })
+                }
+                .None => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn out_ln(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    out_ln("bloodpact ${wire.BLOODPACT_VERSION} — SWIM+Lifeguard & VSR+PAR Distributed Consensus")
+    out_ln("Usage:")
+    out_ln("  bloodpact node --id <N> --http <host:port> --peer <host:port> [--peers 0=h:p,...] [--http-peers 0=h:p,...] [--data <dir>] [--shards <S>] [--no-sync]")
+    out_ln("  bloodpact --version")
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+} {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage()
+        return 0u8
+    }
+    if args[0] == "--version" || args[0] == "-V" {
+        out_ln("bloodpact ${wire.BLOODPACT_VERSION}")
+        return 0u8
+    }
+    if args[0] != "node" {
+        std.sys.Stdio.eprintln("bloodpact: unknown command '${args[0]}'")
+        print_usage()
+        return 2u8
+    }
+
+    let node_id = 0u32
+    let http_bind = "127.0.0.1:8100"
+    let peer_bind = "127.0.0.1:7100"
+    let peers_arg = ""
+    let http_peers_arg = ""
+    let data_dir = ""
+    let num_shards = 1u32
+    let sync_wal = true
+
+    let i = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--id" && i + 1u64 < args.len() {
+            node_id = (try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }).to_u32()
+            i = i + 2u64
+        } else if a == "--http" && i + 1u64 < args.len() {
+            http_bind = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--peer" && i + 1u64 < args.len() {
+            peer_bind = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--peers" && i + 1u64 < args.len() {
+            peers_arg = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--http-peers" && i + 1u64 < args.len() {
+            http_peers_arg = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--data" && i + 1u64 < args.len() {
+            data_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--shards" && i + 1u64 < args.len() {
+            num_shards = (try { std.num.parse_u64(args[i + 1u64])? } catch {
+                std.Malformed { .. } => 1u64
+                std.Overflow { .. } => 1u64
+            }).to_u32()
+            i = i + 2u64
+        } else if a == "--no-sync" {
+            sync_wal = false
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    let .Some((hhost, hport)) = parse_host_port(http_bind) else {
+        std.sys.Stdio.eprintln("bloodpact: invalid --http '${http_bind}'")
+        return 2u8
+    }
+    let .Some((phost, pport)) = parse_host_port(peer_bind) else {
+        std.sys.Stdio.eprintln("bloodpact: invalid --peer '${peer_bind}'")
+        return 2u8
+    }
+    let peers = parse_peers_list(peers_arg, http_peers_arg)
+    let config = node.Config {
+        node_id,
+        http_host: hhost,
+        http_port: hport,
+        peer_host: phost,
+        peer_port: pport,
+        data_dir,
+        num_shards,
+        sync_wal,
+        peers,
+    }
+    try { node.run(config)? } catch {
+        node.RunError { detail } => {
+            std.sys.Stdio.eprintln("bloodpact: ${detail}")
+            1u8
+        }
+    }
+}

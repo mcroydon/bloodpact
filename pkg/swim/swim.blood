@@ -1,0 +1,781 @@
+/// Pure sans-I/O SWIM + Lifeguard cluster membership protocol (`caps: []`, zero `unsafe`).
+///
+/// Implements:
+/// - Peer-to-peer `Ping` / `PingReq` (indirect probe) / `Ack` failure detection
+/// - HashiCorp Lifeguard Local Health Awareness (`lhm` multiplier scaling probe intervals/timeouts)
+/// - Lifeguard dogpile-resistant suspicion timer (smoothly decaying from max -> min with independent confirmations)
+/// - Incarnation-based this-refutation on false suspicion
+/// - Piggybacked gossip dissemination queue with bounded retransmits
+/// - Highest Random Weight (HRW / Rendezvous) placement over `Alive` members for `b4` shard placement
+namespace swim;
+
+pub const MAX_GOSSIP_PER_MSG: u64 = 8u64
+
+@derive(Copy, Eq)
+pub enum MemberState {
+    Alive
+    Suspect
+    Dead
+}
+
+pub fn MemberState.to_u8(this: MemberState) -> u8 {
+    match this {
+        .Alive => 0u8
+        .Suspect => 1u8
+        .Dead => 2u8
+    }
+}
+
+pub fn MemberState.from_u8(v: u8) -> MemberState fails { wire.Error } {
+    if v == 0u8 {
+        .Alive
+    } else if v == 1u8 {
+        .Suspect
+    } else if v == 2u8 {
+        .Dead
+    } else {
+        fail wire.Error.InvalidTag
+    }
+}
+
+/// Tuning parameters for SWIM + Lifeguard.
+@derive(Copy)
+pub struct Config {
+    pub probe_interval_ms: u64
+    pub probe_timeout_ms: u64
+    pub indirect_fanout: u64
+    pub suspicion_min_ms: u64
+    pub suspicion_max_ms: u64
+    pub suspicion_confirm_k: u64
+    pub max_lhm: u32
+    pub gossip_retransmits: u32
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        probe_interval_ms: 500u64,
+        probe_timeout_ms: 200u64,
+        indirect_fanout: 3u64,
+        suspicion_min_ms: 1500u64,
+        suspicion_max_ms: 6000u64,
+        suspicion_confirm_k: 3u64,
+        max_lhm: 8u32,
+        gossip_retransmits: 4u32,
+    }
+}
+
+/// Member record maintained by every SWIM node.
+pub struct Member {
+    pub id: u32
+    pub addr: str
+    pub state: MemberState
+    pub incarnation: u64
+    pub state_changed_ms: u64
+    pub suspect_confirmers: Vec<u32>
+}
+
+/// Piggybacked membership state update carried inside SWIM packets.
+pub struct GossipUpdate {
+    pub target_id: u32
+    pub addr: str
+    pub state: MemberState
+    pub incarnation: u64
+}
+
+/// Wire protocol messages for SWIM + Lifeguard.
+pub enum Msg {
+    Ping { seq: u64, from: u32, updates: Vec<GossipUpdate> }
+    PingReq { seq: u64, from: u32, target: u32, updates: Vec<GossipUpdate> }
+    Ack { seq: u64, from: u32, target: u32, updates: Vec<GossipUpdate> }
+}
+
+/// Outbound packet emitted by the sans-I/O SWIM state machine.
+pub struct Outbound {
+    pub to: u32
+    pub msg: Msg
+}
+
+@derive(Copy)
+priv struct PendingProbe {
+    active: bool
+    seq: u64
+    target: u32
+    started_ms: u64
+    indirect_sent: bool
+}
+
+@derive(Copy)
+priv struct IndirectRelay {
+    seq: u64
+    requester: u32
+    target: u32
+    expires_ms: u64
+}
+
+priv struct GossipEntry {
+    update: GossipUpdate
+    remaining: u32
+}
+
+/// Pure sans-I/O SWIM + Lifeguard node.
+pub struct Node {
+    pub self_id: u32
+    pub self_addr: str
+    pub config: Config
+    pub incarnation: u64
+    pub lhm: u32
+    pub members: Vec<Member>
+    priv gossip: Vec<GossipEntry>
+    priv probe: PendingProbe
+    priv relays: Vec<IndirectRelay>
+    priv next_seq: u64
+    priv next_probe_ms: u64
+    priv probe_cursor: u64
+    priv rng_state: u64
+}
+
+pub fn Node.new(self_id: u32, self_addr: str, config: Config, seed: u64) -> Node {
+    let members: Vec<Member> = []
+    members.push(Member {
+        id: self_id,
+        addr: self_addr.clone(),
+        state: .Alive,
+        incarnation: 1u64,
+        state_changed_ms: 0u64,
+        suspect_confirmers: [],
+    })
+    let s = if seed == 0u64 { 0x9e3779b97f4a7c15u64 ^ self_id.to_u64() } else { seed }
+    Node {
+        self_id,
+        self_addr: self_addr.clone(),
+        config,
+        incarnation: 1u64,
+        lhm: 0u32,
+        members,
+        gossip: [],
+        probe: PendingProbe {
+            active: false,
+            seq: 0u64,
+            target: 0u32,
+            started_ms: 0u64,
+            indirect_sent: false,
+        },
+        relays: [],
+        next_seq: 1u64,
+        next_probe_ms: config.probe_interval_ms,
+        probe_cursor: 0u64,
+        rng_state: s,
+    }
+}
+
+/// Lifeguard-scaled probe interval: `probe_interval_ms * (1 + lhm)`.
+pub fn Node.effective_probe_interval_ms(this: Node) -> u64 {
+    this.config.probe_interval_ms * (1u64 + this.lhm.to_u64())
+}
+
+/// Lifeguard-scaled probe timeout: `probe_timeout_ms * (1 + lhm)`.
+pub fn Node.effective_probe_timeout_ms(this: Node) -> u64 {
+    this.config.probe_timeout_ms * (1u64 + this.lhm.to_u64())
+}
+
+/// Lifeguard dogpile-resistant suspicion timeout in ms for a member with `confirmations` independent reports.
+pub fn Node.suspicion_timeout_ms(this: Node, confirmations: u64) -> u64 {
+    let min_t = this.config.suspicion_min_ms
+    let max_t = if this.config.suspicion_max_ms > min_t { this.config.suspicion_max_ms } else { min_t }
+    let k = if this.config.suspicion_confirm_k == 0u64 { 1u64 } else { this.config.suspicion_confirm_k }
+    let c = if confirmations > k { k } else { confirmations }
+    // Linear-to-log decay from max_t toward min_t as independent confirmations reach k.
+    let span = max_t - min_t
+    let reduction = (span * c) / k
+    max_t - reduction
+}
+
+/// Registers a known peer (e.g. from static seed list or join).
+pub fn Node.add_peer(mut this: Node, id: u32, addr: str, now_ms: u64) {
+    if id == this.self_id { return }
+    let idx = this.find_member_idx(id)
+    match idx {
+        .Some(i) => {
+            if this.members[i].addr != addr {
+                this.members[i].addr = addr.clone()
+            }
+        }
+        .None => {
+            this.members.push(Member {
+                id,
+                addr: addr.clone(),
+                state: .Alive,
+                incarnation: 1u64,
+                state_changed_ms: now_ms,
+                suspect_confirmers: [],
+            })
+            this.enqueue_gossip(GossipUpdate {
+                target_id: id,
+                addr: addr.clone(),
+                state: .Alive,
+                incarnation: 1u64,
+            })
+        }
+    }
+}
+
+/// Returns current state of member `id` if known.
+pub fn Node.member_state(this: Node, id: u32) -> Option<MemberState> {
+    match this.find_member_idx(id) {
+        .Some(i) => .Some(this.members[i].state)
+        .None => .None
+    }
+}
+
+/// Counts members currently considered `Alive`.
+pub fn Node.alive_count(this: Node) -> u64 {
+    let n = 0u64
+    for i in 0u64..this.members.len() {
+        if this.members[i].state == .Alive {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+/// Returns all `Alive` member IDs sorted ascending.
+pub fn Node.alive_ids(this: Node) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0u64..this.members.len() {
+        if this.members[i].state == .Alive {
+            out.push(this.members[i].id)
+        }
+    }
+    sort_u32(mut out)
+    out
+}
+
+/// Highest Random Weight (HRW / Rendezvous) placement over `Alive` members.
+/// Deterministically selects up to `count` alive nodes for `key` (e.g. `4+2` RS shards in `b4`).
+pub fn Node.select_alive_hrw(this: Node, key: [u8], count: u64) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let weights: Vec<u64> = []
+    for i in 0u64..this.members.len() {
+        if this.members[i].state == .Alive {
+            let mid = this.members[i].id
+            let seed = wire.Hash128 { lo: mid.to_u64(), hi: 0x52454e44455a5655u64 }
+            let h = wire.blake3_128_chained(seed, key)
+            ids.push(mid)
+            weights.push(h.lo)
+        }
+    }
+    // Simple selection sort descending by (weight, id) — cluster sizes are small-to-medium.
+    let n = ids.len()
+    let take = if count < n { count } else { n }
+    let out: Vec<u32> = Vec.with_capacity(take)
+    for step in 0u64..take {
+        let best = step
+        for j in (step + 1u64)..n {
+            if weights[j] > weights[best] || (weights[j] == weights[best] && ids[j] < ids[best]) {
+                best = j
+            }
+        }
+        if best != step {
+            let tmp_id = ids[step]
+            ids[step] = ids[best]
+            ids[best] = tmp_id
+            let tmp_w = weights[step]
+            weights[step] = weights[best]
+            weights[best] = tmp_w
+        }
+        out.push(ids[step])
+    }
+    out
+}
+
+/// Advances the SWIM + Lifeguard clock to `now_ms`, returning outbound messages to transmit.
+pub fn Node.tick(mut this: Node, now_ms: u64) -> Vec<Outbound> {
+    let out: Vec<Outbound> = []
+
+    // 1. Expire stale indirect-probe relays.
+    this.prune_relays(now_ms)
+
+    // 2. Check suspicion timers (Lifeguard confirmation-adjusted timeout).
+    for i in 0u64..this.members.len() {
+        if this.members[i].id != this.self_id && this.members[i].state == .Suspect {
+            let elapsed = if now_ms >= this.members[i].state_changed_ms {
+                now_ms - this.members[i].state_changed_ms
+            } else {
+                0u64
+            }
+            let timeout = this.suspicion_timeout_ms(this.members[i].suspect_confirmers.len())
+            if elapsed >= timeout {
+                this.members[i].state = .Dead
+                this.members[i].state_changed_ms = now_ms
+                this.enqueue_gossip(GossipUpdate {
+                    target_id: this.members[i].id,
+                    addr: this.members[i].addr.clone(),
+                    state: .Dead,
+                    incarnation: this.members[i].incarnation,
+                })
+            }
+        }
+    }
+
+    // 3. Check in-flight probe timeout -> escalate to indirect PingReq or mark Suspect.
+    if this.probe.active {
+        let elapsed = if now_ms >= this.probe.started_ms { now_ms - this.probe.started_ms } else { 0u64 }
+        let direct_to = this.effective_probe_timeout_ms()
+        if !this.probe.indirect_sent && elapsed >= direct_to {
+            this.probe.indirect_sent = true
+            let helpers = this.pick_indirect_helpers(this.probe.target)
+            for h_idx in 0u64..helpers.len() {
+                let helper = helpers[h_idx]
+                let updates = this.pop_gossip_batch()
+                out.push(Outbound {
+                    to: helper,
+                    msg: .PingReq {
+                        seq: this.probe.seq,
+                        from: this.self_id,
+                        target: this.probe.target,
+                        updates,
+                    },
+                })
+            }
+        } else if elapsed >= direct_to * 2u64 {
+            // Probe fully timed out: bump Lifeguard LHM (maybe WE are unhealthy!) and suspect target.
+            let target = this.probe.target
+            this.probe.active = false
+            this.bump_lhm(1u32)
+            this.mark_suspect(target, this.self_id, now_ms)
+        }
+    }
+
+    // 4. Start a new periodic probe if due and no probe is active.
+    if !this.probe.active && now_ms >= this.next_probe_ms {
+        this.next_probe_ms = now_ms + this.effective_probe_interval_ms()
+        match this.pick_next_probe_target() {
+            .Some(target) => {
+                let seq = this.next_seq
+                this.next_seq = this.next_seq + 1u64
+                this.probe = PendingProbe {
+                    active: true,
+                    seq,
+                    target,
+                    started_ms: now_ms,
+                    indirect_sent: false,
+                }
+                let updates = this.pop_gossip_batch()
+                out.push(Outbound {
+                    to: target,
+                    msg: .Ping { seq, from: this.self_id, updates },
+                })
+            }
+            .None => {}
+        }
+    }
+
+    out
+}
+
+/// Handles an inbound SWIM message at `now_ms`, returning any immediate outbound replies.
+pub fn Node.on_message(mut this: Node, msg: Msg, now_ms: u64) -> Vec<Outbound> {
+    let out: Vec<Outbound> = []
+    match msg {
+        .Ping { seq, from, updates } => {
+            this.apply_gossip_batch(from, updates, now_ms)
+            let reply_updates = this.pop_gossip_batch()
+            out.push(Outbound {
+                to: from,
+                msg: .Ack {
+                    seq,
+                    from: this.self_id,
+                    target: this.self_id,
+                    updates: reply_updates,
+                },
+            })
+        }
+        .PingReq { seq, from, target, updates } => {
+            this.apply_gossip_batch(from, updates, now_ms)
+            if target == this.self_id {
+                let reply_updates = this.pop_gossip_batch()
+                out.push(Outbound {
+                    to: from,
+                    msg: .Ack {
+                        seq,
+                        from: this.self_id,
+                        target: this.self_id,
+                        updates: reply_updates,
+                    },
+                })
+            } else {
+                // Record relay and forward Ping to target.
+                this.relays.push(IndirectRelay {
+                    seq,
+                    requester: from,
+                    target,
+                    expires_ms: now_ms + this.effective_probe_timeout_ms() * 2u64,
+                })
+                let fwd_updates = this.pop_gossip_batch()
+                out.push(Outbound {
+                    to: target,
+                    msg: .Ping {
+                        seq,
+                        from: this.self_id,
+                        updates: fwd_updates,
+                    },
+                })
+            }
+        }
+        .Ack { seq, from, target, updates } => {
+            this.apply_gossip_batch(from, updates, now_ms)
+            // Satisfy our own active probe if seq & target match.
+            if this.probe.active && this.probe.seq == seq && (target == this.probe.target || from == this.probe.target) {
+                this.probe.active = false
+                this.dec_lhm(1u32)
+                this.mark_alive_on_ack(this.probe.target, now_ms)
+            }
+            // Check if this Ack satisfies an indirect relay we forwarded.
+            let kept: Vec<IndirectRelay> = []
+            for i in 0u64..this.relays.len() {
+                let rel = this.relays[i]
+                if rel.seq == seq && (from == rel.target || target == rel.target) {
+                    let relay_updates = this.pop_gossip_batch()
+                    out.push(Outbound {
+                        to: rel.requester,
+                        msg: .Ack {
+                            seq,
+                            from: this.self_id,
+                            target: rel.target,
+                            updates: relay_updates,
+                        },
+                    })
+                } else {
+                    kept.push(rel)
+                }
+            }
+            this.relays = kept
+        }
+    }
+    out
+}
+
+/// Encodes a `Msg` into a binary wire payload.
+pub fn encode_msg(msg: Msg) -> Vec<u8> {
+    let w = wire.Writer.new()
+    match msg {
+        .Ping { seq, from, updates } => {
+            w.put_u8(1u8)
+            w.put_u64_le(seq)
+            w.put_u32_le(from)
+            encode_updates(mut w, updates)
+        }
+        .PingReq { seq, from, target, updates } => {
+            w.put_u8(2u8)
+            w.put_u64_le(seq)
+            w.put_u32_le(from)
+            w.put_u32_le(target)
+            encode_updates(mut w, updates)
+        }
+        .Ack { seq, from, target, updates } => {
+            w.put_u8(3u8)
+            w.put_u64_le(seq)
+            w.put_u32_le(from)
+            w.put_u32_le(target)
+            encode_updates(mut w, updates)
+        }
+    }
+    w.into_bytes()
+}
+
+/// Decodes a binary wire payload into a `Msg`.
+pub fn decode_msg(data: [u8]) -> Msg fails { wire.Error } {
+    let r = wire.Reader.new(data)
+    let tag = r.read_u8()?
+    if tag == 1u8 {
+        let seq = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let updates = decode_updates(mut r)?
+        .Ping { seq, from, updates }
+    } else if tag == 2u8 {
+        let seq = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let target = r.read_u32_le()?
+        let updates = decode_updates(mut r)?
+        .PingReq { seq, from, target, updates }
+    } else if tag == 3u8 {
+        let seq = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let target = r.read_u32_le()?
+        let updates = decode_updates(mut r)?
+        .Ack { seq, from, target, updates }
+    } else {
+        fail wire.Error.InvalidTag
+    }
+}
+
+priv fn encode_updates(mut w: wire.Writer, updates: Vec<GossipUpdate>) {
+    let n = if updates.len() > MAX_GOSSIP_PER_MSG { MAX_GOSSIP_PER_MSG } else { updates.len() }
+    w.put_u16_le(n.to_u16())
+    for i in 0u64..n {
+        w.put_u32_le(updates[i].target_id)
+        w.put_str(updates[i].addr)
+        w.put_u8(updates[i].state.to_u8())
+        w.put_u64_le(updates[i].incarnation)
+    }
+}
+
+priv fn decode_updates(mut r: wire.Reader) -> Vec<GossipUpdate> fails { wire.Error } {
+    let count = r.read_u16_le()?.to_u64()
+    if count > MAX_GOSSIP_PER_MSG { fail wire.Error.PayloadTooLarge }
+    let out: Vec<GossipUpdate> = Vec.with_capacity(count)
+    for _ in 0u64..count {
+        let target_id = r.read_u32_le()?
+        let addr = r.read_str()?
+        let st = MemberState.from_u8(r.read_u8()?)?
+        let incarnation = r.read_u64_le()?
+        out.push(GossipUpdate { target_id, addr, state: st, incarnation })
+    }
+    out
+}
+
+priv fn Node.apply_gossip_batch(mut this: Node, sender: u32, updates: Vec<GossipUpdate>, now_ms: u64) {
+    for i in 0u64..updates.len() {
+        this.apply_gossip(sender, updates[i], now_ms)
+    }
+}
+
+priv fn Node.apply_gossip(mut this: Node, sender: u32, upd: GossipUpdate, now_ms: u64) {
+    // Self-refutation (Lifeguard): if anyone suspects or marks US dead, bump incarnation & broadcast Alive.
+    if upd.target_id == this.self_id {
+        if upd.state != .Alive && upd.incarnation >= this.incarnation {
+            this.incarnation = upd.incarnation + 1u64
+            this.bump_lhm(1u32)
+            match this.find_member_idx(this.self_id) {
+                .Some(i) => {
+                    this.members[i].incarnation = this.incarnation
+                    this.members[i].state = .Alive
+                    this.members[i].state_changed_ms = now_ms
+                }
+                .None => {}
+            }
+            this.enqueue_gossip(GossipUpdate {
+                target_id: this.self_id,
+                addr: this.self_addr.clone(),
+                state: .Alive,
+                incarnation: this.incarnation,
+            })
+        }
+        return
+    }
+
+    match this.find_member_idx(upd.target_id) {
+        .None => {
+            if upd.state != .Dead {
+                let confirmers: Vec<u32> = []
+                if upd.state == .Suspect { confirmers.push(sender) }
+                this.members.push(Member {
+                    id: upd.target_id,
+                    addr: upd.addr.clone(),
+                    state: upd.state,
+                    incarnation: upd.incarnation,
+                    state_changed_ms: now_ms,
+                    suspect_confirmers: confirmers,
+                })
+                this.enqueue_gossip(upd)
+            }
+        }
+        .Some(i) => {
+            let cur_inc = this.members[i].incarnation
+            let cur_st = this.members[i].state
+            if upd.incarnation < cur_inc {
+                return
+            }
+            if upd.incarnation > cur_inc {
+                this.members[i].incarnation = upd.incarnation
+                this.members[i].state = upd.state
+                this.members[i].state_changed_ms = now_ms
+                this.members[i].suspect_confirmers = []
+                if upd.state == .Suspect {
+                    this.members[i].suspect_confirmers.push(sender)
+                }
+                if !upd.addr.is_empty() {
+                    this.members[i].addr = upd.addr.clone()
+                }
+                this.enqueue_gossip(upd)
+                return
+            }
+            // Same incarnation: Dead > Suspect > Alive.
+            if upd.state == .Dead && cur_st != .Dead {
+                this.members[i].state = .Dead
+                this.members[i].state_changed_ms = now_ms
+                this.enqueue_gossip(upd)
+            } else if upd.state == .Suspect && cur_st == .Alive {
+                this.members[i].state = .Suspect
+                this.members[i].state_changed_ms = now_ms
+                this.members[i].suspect_confirmers = [sender]
+                this.enqueue_gossip(upd)
+            } else if upd.state == .Suspect && cur_st == .Suspect {
+                // Lifeguard: record independent confirmation to accelerate suspicion timer.
+                if !vec_contains_u32(this.members[i].suspect_confirmers, sender) {
+                    this.members[i].suspect_confirmers.push(sender)
+                }
+            }
+        }
+    }
+}
+
+priv fn Node.mark_suspect(mut this: Node, target: u32, confirmer: u32, now_ms: u64) {
+    if target == this.self_id { return }
+    match this.find_member_idx(target) {
+        .Some(i) => {
+            if this.members[i].state == .Alive {
+                this.members[i].state = .Suspect
+                this.members[i].state_changed_ms = now_ms
+                this.members[i].suspect_confirmers = [confirmer]
+                this.enqueue_gossip(GossipUpdate {
+                    target_id: target,
+                    addr: this.members[i].addr.clone(),
+                    state: .Suspect,
+                    incarnation: this.members[i].incarnation,
+                })
+            } else if this.members[i].state == .Suspect {
+                if !vec_contains_u32(this.members[i].suspect_confirmers, confirmer) {
+                    this.members[i].suspect_confirmers.push(confirmer)
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn Node.mark_alive_on_ack(mut this: Node, target: u32, now_ms: u64) {
+    match this.find_member_idx(target) {
+        .Some(i) => {
+            if this.members[i].state == .Suspect {
+                this.members[i].state = .Alive
+                this.members[i].state_changed_ms = now_ms
+                this.members[i].suspect_confirmers = []
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn Node.enqueue_gossip(mut this: Node, upd: GossipUpdate) {
+    let retransmits = if this.config.gossip_retransmits == 0u32 { 1u32 } else { this.config.gossip_retransmits }
+    for i in 0u64..this.gossip.len() {
+        if this.gossip[i].update.target_id == upd.target_id {
+            this.gossip[i].update = upd.clone()
+            this.gossip[i].remaining = retransmits
+            return
+        }
+    }
+    this.gossip.push(GossipEntry { update: upd.clone(), remaining: retransmits })
+}
+
+priv fn Node.pop_gossip_batch(mut this: Node) -> Vec<GossipUpdate> {
+    let batch: Vec<GossipUpdate> = []
+    let kept: Vec<GossipEntry> = []
+    for i in 0u64..this.gossip.len() {
+        let entry = this.gossip[i].clone()
+        if batch.len() < MAX_GOSSIP_PER_MSG {
+            batch.push(entry.update.clone())
+            if entry.remaining > 1u32 {
+                kept.push(GossipEntry { update: entry.update.clone(), remaining: entry.remaining - 1u32 })
+            }
+        } else {
+            kept.push(entry)
+        }
+    }
+    this.gossip = kept
+    batch
+}
+
+priv fn Node.pick_next_probe_target(mut this: Node) -> Option<u32> {
+    let candidates: Vec<u32> = []
+    for i in 0u64..this.members.len() {
+        let m = this.members[i]
+        if m.id != this.self_id && m.state != .Dead {
+            candidates.push(m.id)
+        }
+    }
+    if candidates.is_empty() { return .None }
+    let idx = this.probe_cursor % candidates.len()
+    this.probe_cursor = this.probe_cursor + 1u64
+    .Some(candidates[idx])
+}
+
+priv fn Node.pick_indirect_helpers(mut this: Node, target: u32) -> Vec<u32> {
+    let pool: Vec<u32> = []
+    for i in 0u64..this.members.len() {
+        let m = this.members[i]
+        if m.id != this.self_id && m.id != target && m.state == .Alive {
+            pool.push(m.id)
+        }
+    }
+    let out: Vec<u32> = []
+    let want = this.config.indirect_fanout
+    while out.len() < want && !pool.is_empty() {
+        let r = this.next_rand() % pool.len()
+        out.push(pool[r])
+        let last = pool.len() - 1u64
+        pool[r] = pool[last]
+        let _ = pool.pop() ?? 0u32
+    }
+    out
+}
+
+priv fn Node.prune_relays(mut this: Node, now_ms: u64) {
+    let kept: Vec<IndirectRelay> = []
+    for i in 0u64..this.relays.len() {
+        if this.relays[i].expires_ms > now_ms {
+            kept.push(this.relays[i])
+        }
+    }
+    this.relays = kept
+}
+
+priv fn Node.find_member_idx(this: Node, id: u32) -> Option<u64> {
+    for i in 0u64..this.members.len() {
+        if this.members[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn Node.bump_lhm(mut this: Node, delta: u32) {
+    let next = this.lhm + delta
+    this.lhm = if next > this.config.max_lhm { this.config.max_lhm } else { next }
+}
+
+priv fn Node.dec_lhm(mut this: Node, delta: u32) {
+    this.lhm = if this.lhm > delta { this.lhm - delta } else { 0u32 }
+}
+
+priv fn Node.next_rand(mut this: Node) -> u64 {
+    let x = this.rng_state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    this.rng_state = x
+    x
+}
+
+priv fn vec_contains_u32(xs: Vec<u32>, v: u32) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn sort_u32(mut xs: Vec<u32>) {
+    let n = xs.len()
+    for i in 0u64..n {
+        let min_i = i
+        for j in (i + 1u64)..n {
+            if xs[j] < xs[min_i] { min_i = j }
+        }
+        if min_i != i {
+            let tmp = xs[i]
+            xs[i] = xs[min_i]
+            xs[min_i] = tmp
+        }
+    }
+}

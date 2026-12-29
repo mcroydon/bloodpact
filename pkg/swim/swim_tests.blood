@@ -1,0 +1,85 @@
+namespace swim;
+
+test "swim: lifeguard suspicion timeout decays with independent confirmations" {
+    let n = Node.new(1u32, "127.0.0.1:7001", Config.default(), 42u64)
+    let t0 = n.suspicion_timeout_ms(0u64)
+    let t1 = n.suspicion_timeout_ms(1u64)
+    let t3 = n.suspicion_timeout_ms(3u64)
+    assert(t0 == 6000u64)
+    assert(t1 < t0)
+    assert(t3 == 1500u64)
+}
+
+test "swim: this-refutation increments incarnation and bumps LHM" {
+    let n = Node.new(1u32, "127.0.0.1:7001", Config.default(), 1u64)
+    n.add_peer(2u32, "127.0.0.1:7002", 0u64)
+    let suspect_me: Vec<GossipUpdate> = [GossipUpdate {
+        target_id: 1u32,
+        addr: "127.0.0.1:7001",
+        state: .Suspect,
+        incarnation: 1u64,
+    }]
+    let replies = n.on_message(.Ping { seq: 9u64, from: 2u32, updates: suspect_me }, 100u64)
+    assert(n.incarnation == 2u64)
+    assert(n.lhm == 1u32)
+    assert(n.effective_probe_timeout_ms() == 400u64)
+    assert(replies.len() == 1u64)
+}
+
+test "swim: probe -> indirect ping-req -> suspect -> dead progression" {
+    let config = Config.default()
+    let n1 = Node.new(1u32, "127.0.0.1:7001", config, 7u64)
+    n1.add_peer(2u32, "127.0.0.1:7002", 0u64)
+    n1.add_peer(3u32, "127.0.0.1:7003", 0u64)
+
+    // First probe fires at t=500ms targeting peer 2.
+    let out1 = n1.tick(500u64)
+    assert(out1.len() == 1u64)
+    assert(out1[0].to == 2u32)
+
+    // At t=700ms (direct timeout), escalates to PingReq via helper 3.
+    let out2 = n1.tick(700u64)
+    assert(out2.len() == 1u64)
+    assert(out2[0].to == 3u32)
+
+    // At t=900ms (2x timeout), marks peer 2 Suspect and bumps LHM.
+    let _ = n1.tick(900u64)
+    assert(n1.member_state(2u32) == .Some(.Suspect))
+    assert(n1.lhm == 1u32)
+
+    // After suspicion timeout expires, peer 2 becomes Dead.
+    let _ = n1.tick(10_000u64)
+    assert(n1.member_state(2u32) == .Some(.Dead))
+}
+
+test "swim: wire codec round-trip and HRW placement determinism" {
+    let n = Node.new(1u32, "127.0.0.1:7001", Config.default(), 99u64)
+    for id in 2u32..9u32 {
+        n.add_peer(id, "127.0.0.1:700${id}", 0u64)
+    }
+    let shards_a = n.select_alive_hrw(wire.str_bytes("bucket/photo.jpg"), 6u64)
+    let shards_b = n.select_alive_hrw(wire.str_bytes("bucket/photo.jpg"), 6u64)
+    assert(shards_a.len() == 6u64)
+    for i in 0u64..6u64 {
+        assert(shards_a[i] == shards_b[i])
+    }
+
+    let msg = Msg.PingReq {
+        seq: 77u64,
+        from: 1u32,
+        target: 4u32,
+        updates: [GossipUpdate { target_id: 2u32, addr: "10.0.0.2:7002", state: .Alive, incarnation: 3u64 }],
+    }
+    let raw = encode_msg(msg)
+    let decoded = decode_msg(raw)?
+    match decoded {
+        .PingReq { seq, from, target, updates } => {
+            assert(seq == 77u64)
+            assert(from == 1u32)
+            assert(target == 4u32)
+            assert(updates.len() == 1u64)
+            assert(updates[0].target_id == 2u32)
+        }
+        _ => assert(false)
+    }
+}
