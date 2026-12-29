@@ -293,3 +293,44 @@ test "sim: crash, corrupt disk, and VSR recovery under lossy network + strict li
     }
     assert(check_cas_linearizable(history))
 }
+
+test "DST: log compaction & BLAKE3-verified InstallSnapshot catch-up for lagging replica" {
+    let sim = Cluster.new(5u32, 0x54a9_5007u64, NetFaultConfig.clean())
+    assert(sim.run_for(10u64, 25u64))
+
+    // Crash node 4 before committing 12 entries and compacting primary + healthy backups!
+    sim.crash_node(4u32)
+    for k in 1u64..13u64 {
+        let .Some(p) = sim.find_primary() else { assert(false); return }
+        sim.submit(p, vsr.ClientRequest {
+            client_id: 77u64,
+            request_num: k,
+            cmd: .Put { key: "k${k}", value: encode_u64_val(k * 10u64) },
+        })
+        assert(sim.run_for(12u64, 25u64))
+    }
+
+    // Compact nodes 0..4 (drops in-memory log entries up to commit_num!)
+    let .Some(p_now) = sim.find_primary() else { assert(false); return }
+    assert(sim.compact_node(p_now))
+    assert(sim.replicas[p_now.to_u64()].snapshot_op >= 12u64)
+    assert(sim.replicas[p_now.to_u64()].log_entries_in_memory() == 0u64)
+
+    // Write 2 more entries AFTER snapshot compaction so both Snapshot + tail WAL are needed!
+    for k in 13u64..15u64 {
+        sim.submit(p_now, vsr.ClientRequest {
+            client_id: 77u64,
+            request_num: k,
+            cmd: .Put { key: "k${k}", value: encode_u64_val(k * 10u64) },
+        })
+        assert(sim.run_for(12u64, 25u64))
+    }
+
+    // Restart node 4 with empty disk -> must catch up via InstallSnapshot + tail entries!
+    sim.restart_node(4u32)
+    assert(sim.run_for(60u64, 25u64))
+    assert(sim.replicas[4].status == .Normal)
+    assert(sim.replicas[4].snapshots_installed >= 1u64)
+    assert(sim.replicas[4].store.digest() == sim.replicas[p_now.to_u64()].store.digest())
+    assert(sim.replicas[4].last_applied == sim.replicas[p_now.to_u64()].last_applied)
+}

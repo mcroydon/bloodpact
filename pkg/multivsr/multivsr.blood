@@ -38,6 +38,8 @@ pub fn msg_shard_id(msg: vsr.Msg) -> u32 {
         .RepairPrepare { shard_id, .. } => shard_id
         .Recovery { shard_id, .. } => shard_id
         .RecoveryResponse { shard_id, .. } => shard_id
+        .InstallSnapshot { shard_id, .. } => shard_id
+        .InstallSnapshotOk { shard_id, .. } => shard_id
     }
 }
 

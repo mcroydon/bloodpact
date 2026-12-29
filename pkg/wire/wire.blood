@@ -4,7 +4,7 @@
 /// so untrusted or corrupted network/disk bytes return `Error` instead of trapping.
 namespace wire;
 
-pub const BLOODPACT_VERSION: str = "0.1.0"
+pub const BLOODPACT_VERSION: str = "0.2.0"
 pub const FRAME_MAGIC: u32 = 0x54435042u32 // "BPCT" little-endian
 pub const FRAME_HEADER_LEN: u64 = 12u64
 pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216u64 // 16 MiB cap
@@ -39,6 +39,18 @@ pub fn Hash128.to_hex(this: Hash128) -> str {
         }
     }
     std.text.from_utf8_lossy(out)
+}
+
+/// Constant-time comparison of two strings (for cluster authentication tokens).
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    let ab = std.bytes.of_str(a)
+    let bb = std.bytes.of_str(b)
+    if ab.len() != bb.len() { return false }
+    let diff = 0u8
+    for i in 0u64..ab.len() {
+        diff = diff | (ab[i] ^ bb[i])
+    }
+    diff == 0u8
 }
 
 /// Computes a 128-bit BLAKE3 digest of `data`.

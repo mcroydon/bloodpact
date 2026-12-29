@@ -55,14 +55,33 @@ priv struct InFlightPacket {
     payload: Vec<u8>
 }
 
-/// Simulated persistent WAL disk for one replica (survives crashes and supports bit-flip injection).
+/// Simulated persistent WAL + Snapshot disk for one replica (survives crashes and supports bit-flip injection).
 pub struct Disk {
+    pub snapshot: Option<vsr.Snapshot>
     pub entries: Vec<vsr.LogEntry>
     pub corrupt_ops: Vec<u64>
 }
 
 pub fn Disk.new() -> Disk {
-    Disk { entries: [], corrupt_ops: [] }
+    Disk { snapshot: .None, entries: [], corrupt_ops: [] }
+}
+
+pub fn Disk.persist_snapshot(mut this: Disk, snap: vsr.Snapshot) {
+    this.snapshot = .Some(snap.clone_snap())
+    let kept: Vec<vsr.LogEntry> = []
+    for i in 0u64..this.entries.len() {
+        if this.entries[i].op > snap.last_included_op {
+            kept.push(this.entries[i].clone_entry())
+        }
+    }
+    this.entries = kept
+    let kept_c: Vec<u64> = []
+    for i in 0u64..this.corrupt_ops.len() {
+        if this.corrupt_ops[i] > snap.last_included_op {
+            kept_c.push(this.corrupt_ops[i])
+        }
+    }
+    this.corrupt_ops = kept_c
 }
 
 pub fn Disk.persist(mut this: Disk, entry: vsr.LogEntry) {
@@ -223,7 +242,23 @@ pub fn Cluster.restart_node(mut this: Cluster, idx: u32) {
     for k in 0u64..this.disks[i].corrupt_ops.len() {
         cor.push(this.disks[i].corrupt_ops[k])
     }
-    this.replicas[i] = vsr.Replica.from_wal(vsr.Config.default(0u32, idx, this.n), persisted, cor, nonce)
+    let snap_opt: Option<vsr.Snapshot> = match this.disks[i].snapshot {
+        .Some(s) => .Some(s.clone_snap())
+        .None => .None
+    }
+    this.replicas[i] = vsr.Replica.from_snapshot_and_wal(vsr.Config.default(0u32, idx, this.n), snap_opt, persisted, cor, nonce)
+}
+
+/// Triggers snapshot compaction on node `idx` and persists it to simulated `Disk`.
+pub fn Cluster.compact_node(mut this: Cluster, idx: u32) -> bool {
+    if idx >= this.n || this.crashed[idx.to_u64()] { return false }
+    match this.replicas[idx.to_u64()].take_snapshot() {
+        .Some(snap) => {
+            this.disks[idx.to_u64()].persist_snapshot(snap)
+            true
+        }
+        .None => false
+    }
 }
 
 /// Injects a real storage bit-flip corruption at `op` on node `idx` (both on disk and live PAR hook).
@@ -402,6 +437,9 @@ priv fn Cluster.process_actions(mut this: Cluster, from: u32, actions: Vec<vsr.A
         match actions[i] {
             .PersistEntry { entry } => {
                 this.disks[from.to_u64()].persist(entry)
+            }
+            .PersistSnapshot { snapshot } => {
+                this.disks[from.to_u64()].persist_snapshot(snapshot)
             }
             .ReplyClient { reply } => {
                 this.replies.push(reply.clone())

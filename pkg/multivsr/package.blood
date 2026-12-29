@@ -4,7 +4,7 @@
 /// across all physical cluster nodes via rotating shard primaries `(shard_id + view) % replica_count`.
 Package {
     name: "multivsr"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     deps: [
         Dep { name: "wire", caps: [] }

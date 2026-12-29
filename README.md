@@ -36,9 +36,10 @@ Built to give **`b4`** (S3/R2 object store), **`bloodkey`**, and **`bloodmist`**
 | `pkg/vsr` | `caps: []` | Sans-I/O **Viewstamped Replication Revisited + Protocol-Aware Recovery (VSR + PAR)**, leader read leases, client idempotency sessions, deterministic KV/CAS state machine |
 | `pkg/multivsr` | `caps: []` | Cassandra/Ceph-PG-style **static virtual-shard Multi-VSR** (`blake3(key) % S`) spreading primaries evenly across physical nodes |
 | `pkg/sim` | `caps: []` | **Deterministic Simulation Testing (DST)** engine (lossy/reordering network, asymmetric partitions, crash/restart, disk bit-flips, Wing-Gong `cas-register` linearizability oracle) |
-| `pkg/wal` | `caps: [.Fs]` | Checksummed, crash-safe on-disk WAL (`BPWL`) surfacing `corrupt_ops` explicitly to PAR |
-| `pkg/node` | `[.Clock, .Fs, .Net, .Random, .Stdio]` | Non-blocking `std.sys.Poll` TCP peer mesh + HTTP/1.1 JSON register/KV/CAS server |
-| `app/bloodpact` | CLI + Daemon | Standalone `bloodpact node` binary |
+| `pkg/wal` | `caps: [.Fs]` | Checksummed, crash-safe on-disk WAL (`BPWL`) + BLAKE3-verified snapshots (`BPSN`), cached append FDs, and explicit `corrupt_ops` PAR surfacing |
+| `pkg/config` | `caps: [.Fs]` | Multi-format `.toml` / `.yml` / `.json` node & cluster configuration loader |
+| `pkg/node` | `[.Clock, .Fs, .Net, .Random, .Stdio]` | Non-blocking `std.sys.Poll` TCP peer mesh + HTTP/1.1 Keep-Alive JSON server (`--cluster-token`, Slowloris/header caps, fault-injection gating) |
+| `app/bloodpact` | CLI + Daemon + TUI | Standalone `bloodpact node` binary & live cluster dashboard (`bloodpact --top`) |
 
 ## Quickstart
 
@@ -55,14 +56,20 @@ blood build bloodpact.main --opt 3 --lto thin -o target/bloodpact
 python3 tools/jepsen_local.py
 ```
 
-### Single-Node Mode (Scales Down)
+### Single-Node Mode, Config Files & Live TUI
 ```sh
 ./target/bloodpact node --id 0 --http 127.0.0.1:8100 --peer 127.0.0.1:7100 --data ./data/n0 --shards 4
+./target/bloodpact node --config cluster.toml   # also supports .yml/.yaml and .json
+./target/bloodpact --top --target 127.0.0.1:8100
 curl -X PUT -d 'hello' http://127.0.0.1:8100/v1/kv/greeting
 curl http://127.0.0.1:8100/v1/kv/greeting
 curl -X POST -d 'world' 'http://127.0.0.1:8100/v1/cas/greeting?expected=hello'
 curl http://127.0.0.1:8100/health
 ```
+
+### Measured 3-Node Local Performance (`v0.2.0`)
+- **3-node replicated VSR PUTs (Keep-Alive):** `p50 = 0.10ms`, `p99 = 0.20ms` (one-shot TCP: `3,898 ops/s`, 2.0× faster than `v0.1.0`)
+- **3-node linearizable lease GETs (Keep-Alive):** **`18,067 ops/s`**, `p50 = 0.05ms`, `p99 = 0.08ms`
 
 ### Official Clojure Jepsen Suite
 See [jepsen/README.md](jepsen/README.md) for running the genuine Clojure Jepsen (`0.3.8`) + Knossos (`0.3.12`) test harness (`partition`, `pause`, and `bitflip` nemeses).

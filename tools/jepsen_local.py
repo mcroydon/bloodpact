@@ -421,7 +421,7 @@ def main():
         sys.exit(1)
 
     passed = 0
-    total = 6
+    total = 8
     all_history: list[dict] = []
 
     cluster = LiveCluster(n=5, shards=1)
@@ -602,7 +602,107 @@ def main():
     finally:
         mcluster.close()
 
-    print(f"\nSummary: {passed}/{total} live multi-node Jepsen & PAR fault probes passed (strictly linearizable!)")
+    # 7. Security Hardening: fault-injection 403 default, --cluster-token 401/200, and 431 header cap
+    sec_tmp = tempfile.mkdtemp(prefix="bp_sec_")
+    sec_hp = free_port()
+    sec_pp = free_port()
+    sec_cfg = os.path.join(sec_tmp, "node.toml")
+    with open(sec_cfg, "w") as f:
+        f.write(
+            f'[node]\nid = 0\nhttp = "127.0.0.1:{sec_hp}"\npeer = "127.0.0.1:{sec_pp}"\n'
+            f'data_dir = "{os.path.join(sec_tmp, "d0")}"\nshards = 1\nsync_wal = false\n'
+            f'[security]\ncluster_token = "s3cr3t-cluster-key"\nenable_fault_injection = false\n'
+        )
+    sec_proc = subprocess.Popen([BIN, "node", "--config", sec_cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(50):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{sec_hp}/health", timeout=1.0) as r:
+                    if r.status == 200:
+                        break
+            except Exception:
+                time.sleep(0.05)
+
+        # Missing token -> 401 Unauthorized!
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{sec_hp}/v1/kv/foo", timeout=2.0)
+            raise AssertionError("unauthenticated GET should fail 401")
+        except urllib.error.HTTPError as e:
+            assert e.code == 401, f"expected 401, got {e.code}"
+
+        # Valid X-Cluster-Token -> 200 OK!
+        req_put = urllib.request.Request(
+            f"http://127.0.0.1:{sec_hp}/v1/kv/foo",
+            data=b"bar",
+            method="PUT",
+            headers={"X-Cluster-Token": "s3cr3t-cluster-key"},
+        )
+        with urllib.request.urlopen(req_put, timeout=2.0) as r:
+            assert r.status == 200
+
+        # /v1/admin/corrupt disabled by default -> 403 Forbidden even with valid token!
+        req_cor = urllib.request.Request(
+            f"http://127.0.0.1:{sec_hp}/v1/admin/corrupt?shard=0&op=1",
+            method="POST",
+            headers={"X-Cluster-Token": "s3cr3t-cluster-key"},
+        )
+        try:
+            urllib.request.urlopen(req_cor, timeout=2.0)
+            raise AssertionError("/v1/admin/corrupt should return 403 by default")
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, f"expected 403, got {e.code}"
+
+        # Oversized HTTP headers (>16 KiB) -> 431 Request Header Fields Too Large!
+        with socket.create_connection(("127.0.0.1", sec_hp), timeout=2.0) as sock:
+            sock.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nX-Pad: " + b"A" * 20000 + b"\r\n\r\n")
+            resp_raw = sock.recv(512)
+            assert b"431 " in resp_raw, f"expected 431, got {resp_raw!r}"
+
+        print("[PASS] security:toml_config_cluster_token_401_fault_gate_403_and_header_cap_431 -- verified=True")
+        passed += 1
+    finally:
+        sec_proc.kill()
+        sec_proc.wait(timeout=3)
+        shutil.rmtree(sec_tmp, ignore_errors=True)
+
+    # 8. Live Snapshot Compaction + BLAKE3-verified InstallSnapshot catch-up on wiped rejoining node!
+    snap_cluster = LiveCluster(n=3, shards=1)
+    try:
+        snap_cluster.wait_ready()
+        time.sleep(0.3)
+        p0 = snap_cluster.find_primary()
+        assert p0 is not None
+        for idx in range(1, 25):
+            r = run_cas_client_op(snap_cluster, f"sk{idx}", "write", arg=f"sv{idx}", client_id=800, req_num=idx, target=p0)
+            assert r["ok"], f"snap write {idx} failed: {r}"
+        wait_converged(snap_cluster, [0, 1, 2], timeout=6.0)
+
+        # Trigger compaction via /v1/admin/snapshot on primary -> verifies shard_0.snap written & log_in_memory == 0!
+        code, snap_resp = snap_cluster.http_req(p0, "POST", "/v1/admin/snapshot")
+        assert code == 200 and snap_resp.get("compacted_shards") == 1, f"snapshot failed: {code} {snap_resp}"
+        hp0 = snap_cluster.health(p0)
+        assert hp0 is not None and hp0["snapshot_op"] >= 24 and hp0["log_in_memory"] == 0, hp0
+        assert os.path.exists(os.path.join(snap_cluster.data_dirs[p0], "shard_0.snap"))
+
+        # Kill node 2, WIPE its data dir completely, write 2 more keys, then restart node 2 -> must catch up via InstallSnapshot!
+        victim = (p0 + 2) % 3
+        snap_cluster.kill_node(victim)
+        shutil.rmtree(snap_cluster.data_dirs[victim], ignore_errors=True)
+        os.makedirs(snap_cluster.data_dirs[victim], exist_ok=True)
+        for idx in (25, 26):
+            r = run_cas_client_op(snap_cluster, f"sk{idx}", "write", arg=f"sv{idx}", client_id=800, req_num=idx, target=p0)
+            assert r["ok"]
+
+        snap_cluster.start_node(victim)
+        dig_snap = wait_converged(snap_cluster, [0, 1, 2], timeout=10.0)
+        hv = snap_cluster.health(victim)
+        assert hv is not None and hv["snapshots_installed"] >= 1 and hv["digest"] == dig_snap, hv
+        print(f"[PASS] jepsen:live_snapshot_compaction_and_install_snapshot_catchup -- snap_op={hp0['snapshot_op']} victim_installed={hv['snapshots_installed']} digest={dig_snap[:16]}...")
+        passed += 1
+    finally:
+        snap_cluster.close()
+
+    print(f"\nSummary: {passed}/{total} live multi-node Jepsen, Security, Snapshot & PAR probes passed (strictly linearizable!)")
     if passed != total:
         sys.exit(1)
 

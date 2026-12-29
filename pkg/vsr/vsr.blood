@@ -10,6 +10,58 @@
 /// - Scales down to `replica_count == 1` (immediate local commit) and up to 3/5/7 replicas per shard
 namespace vsr;
 
+/// Security bounds enforced on wire messages and client commands.
+pub const MAX_VIEW_JUMP: u64 = 10_000u64
+pub const MAX_DECODE_ENTRIES: u64 = 65_536u64
+pub const MAX_KEY_LEN: u64 = 4_096u64
+pub const MAX_VALUE_LEN: u64 = 1_048_576u64
+
+/// BLAKE3-128 verified state-machine snapshot for log compaction and fast catch-up (`InstallSnapshot`).
+pub struct Snapshot {
+    pub shard_id: u32
+    pub view: u64
+    pub last_included_op: u64
+    pub last_included_checksum: wire.Hash128
+    pub state_digest: wire.Hash128
+    pub kv_bytes: Vec<u8>
+}
+
+pub fn Snapshot.verify(this: Snapshot) -> bool {
+    wire.blake3_128(this.kv_bytes) == this.state_digest
+}
+
+pub fn Snapshot.clone_snap(this: Snapshot) -> Snapshot {
+    Snapshot {
+        shard_id: this.shard_id,
+        view: this.view,
+        last_included_op: this.last_included_op,
+        last_included_checksum: this.last_included_checksum,
+        state_digest: this.state_digest,
+        kv_bytes: wire.clone_bytes(this.kv_bytes),
+    }
+}
+
+pub fn encode_snapshot(mut w: wire.Writer, snap: Snapshot) {
+    w.put_u32_le(snap.shard_id)
+    w.put_u64_le(snap.view)
+    w.put_u64_le(snap.last_included_op)
+    w.put_hash128(snap.last_included_checksum)
+    w.put_hash128(snap.state_digest)
+    w.put_bytes(snap.kv_bytes)
+}
+
+pub fn decode_snapshot(mut r: wire.Reader) -> Snapshot fails { wire.Error } {
+    let shard_id = r.read_u32_le()?
+    let view = r.read_u64_le()?
+    let last_included_op = r.read_u64_le()?
+    let last_included_checksum = r.read_hash128()?
+    let state_digest = r.read_hash128()?
+    let kv_bytes = r.read_bytes()?
+    let snap = Snapshot { shard_id, view, last_included_op, last_included_checksum, state_digest, kv_bytes }
+    if !snap.verify() { fail wire.Error.ChecksumMismatch }
+    snap
+}
+
 @derive(Copy, Eq)
 pub enum ReplicaStatus {
     Normal
@@ -196,12 +248,25 @@ pub enum Msg {
         from: u32
         entries: Vec<LogEntry>
     }
+    InstallSnapshot {
+        shard_id: u32
+        view: u64
+        from: u32
+        snapshot: Snapshot
+    }
+    InstallSnapshotOk {
+        shard_id: u32
+        view: u64
+        op: u64
+        from: u32
+    }
 }
 
 /// Side-effect actions emitted by the sans-I/O VSR replica for the runtime shell (or DST simulator).
 pub enum Action {
     Send { to: u32, msg: Msg }
     PersistEntry { entry: LogEntry }
+    PersistSnapshot { snapshot: Snapshot }
     ReplyClient { reply: ClientReply }
 }
 
@@ -245,10 +310,14 @@ pub struct Replica {
     pub op_num: u64
     pub commit_num: u64
     pub last_applied: u64
+    pub snapshot_op: u64
+    pub snapshot_checksum: wire.Hash128
+    pub snapshots_taken: u64
+    pub snapshots_installed: u64
     pub store: KvStore
     pub par_repairs_completed: u64
     pub lease_reads_served: u64
-    priv slots: Vec<SlotState> // 1-indexed: slots[op - 1] holds op
+    priv slots: Vec<SlotState> // indexed relative to snapshot_op: slots[op - snapshot_op - 1] holds op
     priv pending_acks: Vec<PendingAcks>
     priv sessions: Vec<ClientSession>
     priv svc_votes: Vec<u32>
@@ -275,6 +344,10 @@ pub fn Replica.new(config: Config) -> Replica {
         op_num: 0u64,
         commit_num: 0u64,
         last_applied: 0u64,
+        snapshot_op: 0u64,
+        snapshot_checksum: wire.HASH_ZERO,
+        snapshots_taken: 0u64,
+        snapshots_installed: 0u64,
         store: KvStore.new(),
         par_repairs_completed: 0u64,
         lease_reads_served: 0u64,
@@ -301,24 +374,64 @@ pub fn Replica.from_wal(
     corrupt_ops: Vec<u64>,
     nonce: u64,
 ) -> Replica {
+    Replica.from_snapshot_and_wal(config, .None, entries, corrupt_ops, nonce)
+}
+
+/// Restores a replica from an optional BLAKE3-verified `Snapshot` plus subsequent WAL entries.
+pub fn Replica.from_snapshot_and_wal(
+    config: Config,
+    snap_opt: Option<Snapshot>,
+    entries: Vec<LogEntry>,
+    corrupt_ops: Vec<u64>,
+    nonce: u64,
+) -> Replica {
     let r = Replica.new(config)
+    match snap_opt {
+        .Some(snap) => {
+            if snap.verify() {
+                let restored: Option<KvStore> = try { .Some(KvStore.restore_snapshot(snap.kv_bytes)?) } catch {
+                    wire.Error.Truncated => .None
+                    wire.Error.BadMagic => .None
+                    wire.Error.ChecksumMismatch => .None
+                    wire.Error.PayloadTooLarge => .None
+                    wire.Error.InvalidTag => .None
+                    wire.Error.InvalidUtf8 => .None
+                }
+                match restored {
+                    .Some(kv) => {
+                        r.store = kv
+                        r.snapshot_op = snap.last_included_op
+                        r.snapshot_checksum = snap.last_included_checksum
+                        r.last_applied = snap.last_included_op
+                        r.commit_num = snap.last_included_op
+                        r.op_num = snap.last_included_op
+                        r.view = snap.view
+                        r.normal_view = snap.view
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
     for i in 0u64..entries.len() {
         let e = entries[i].clone_entry()
-        if e.op > 0u64 && e.verify_checksum() {
+        if e.op <= r.snapshot_op { continue }
+        if e.verify_checksum() {
             r.put_slot_present(e.clone_entry())
             if e.op > r.op_num { r.op_num = e.op }
             if e.view > r.view {
                 r.view = e.view
                 r.normal_view = e.view
             }
-        } else if e.op > 0u64 {
+        } else {
             r.set_slot_corrupt(e.op)
             if e.op > r.op_num { r.op_num = e.op }
         }
     }
     for i in 0u64..corrupt_ops.len() {
         let cop = corrupt_ops[i]
-        if cop > 0u64 {
+        if cop > r.snapshot_op {
             r.set_slot_corrupt(cop)
             if cop > r.op_num { r.op_num = cop }
         }
@@ -327,11 +440,75 @@ pub fn Replica.from_wal(
         r.status = .Recovering
         r.rec_nonce = if nonce == 0u64 { 1u64 } else { nonce }
     } else {
-        // Single-node mode: all intact persisted entries are committed.
         r.commit_num = r.op_num
         let _ = r.apply_committed()
     }
     r
+}
+
+/// Captures a BLAKE3-128 verified snapshot at `last_applied` and compacts in-memory log slots.
+pub fn Replica.take_snapshot(mut this: Replica) -> Option<Snapshot> {
+    if this.last_applied <= this.snapshot_op { return .None }
+    let .Some(csum) = this.checksum_at(this.last_applied) else { return .None }
+    let kv_bytes = this.store.snapshot_bytes()
+    let digest = wire.blake3_128(kv_bytes)
+    let new_base = this.last_applied
+    let old_base = this.snapshot_op
+    let drop_n = new_base - old_base
+    if drop_n >= this.slots.len() {
+        this.slots = []
+    } else {
+        let kept: Vec<SlotState> = Vec.with_capacity(this.slots.len() - drop_n)
+        for i in drop_n..this.slots.len() { kept.push(clone_slot(this.slots[i])) }
+        this.slots = kept
+    }
+    this.snapshot_op = new_base
+    this.snapshot_checksum = csum
+    this.snapshots_taken = this.snapshots_taken + 1u64
+    .Some(Snapshot {
+        shard_id: this.config.shard_id,
+        view: this.view,
+        last_included_op: new_base,
+        last_included_checksum: csum,
+        state_digest: digest,
+        kv_bytes,
+    })
+}
+
+/// Installs a verified peer snapshot, compacting log slots up to `snap.last_included_op`.
+pub fn Replica.install_snapshot(mut this: Replica, snap: Snapshot) -> bool {
+    if snap.shard_id != this.config.shard_id { return false }
+    if !snap.verify() { return false }
+    if snap.last_included_op <= this.snapshot_op { return false }
+    let kv_res: Option<KvStore> = try { .Some(KvStore.restore_snapshot(snap.kv_bytes)?) } catch {
+        wire.Error.Truncated => .None
+        wire.Error.BadMagic => .None
+        wire.Error.ChecksumMismatch => .None
+        wire.Error.PayloadTooLarge => .None
+        wire.Error.InvalidTag => .None
+        wire.Error.InvalidUtf8 => .None
+    }
+    let .Some(kv) = kv_res else { return false }
+    let drop_n = snap.last_included_op - this.snapshot_op
+    if drop_n >= this.slots.len() {
+        this.slots = []
+    } else {
+        let kept: Vec<SlotState> = Vec.with_capacity(this.slots.len() - drop_n)
+        for i in drop_n..this.slots.len() { kept.push(clone_slot(this.slots[i])) }
+        this.slots = kept
+    }
+    this.store = kv
+    this.snapshot_op = snap.last_included_op
+    this.snapshot_checksum = snap.last_included_checksum
+    if snap.last_included_op > this.last_applied { this.last_applied = snap.last_included_op }
+    if snap.last_included_op > this.commit_num { this.commit_num = snap.last_included_op }
+    if snap.last_included_op > this.op_num { this.op_num = snap.last_included_op }
+    this.snapshots_installed = this.snapshots_installed + 1u64
+    true
+}
+
+pub fn Replica.log_entries_in_memory(this: Replica) -> u64 {
+    this.slots.len()
 }
 
 pub fn Replica.is_primary(this: Replica) -> bool {
@@ -342,14 +519,17 @@ pub fn Replica.primary_idx(this: Replica) -> u32 {
     this.config.primary_for_view(this.view)
 }
 
-/// Returns whether this replica has any missing or storage-corrupted log slot `<= target_op`.
+/// Returns whether this replica has any missing or storage-corrupted log slot `(snapshot_op, target_op]`.
 pub fn Replica.has_corrupt_or_gap(this: Replica, target_op: u64) -> bool {
-    let limit = if target_op > this.slots.len() { target_op } else { this.slots.len() }
-    for op in 1u64..(limit + 1u64) {
-        if op > this.slots.len() {
+    let end_op = this.snapshot_op + this.slots.len()
+    let limit = if target_op > end_op { target_op } else { end_op }
+    if limit <= this.snapshot_op { return false }
+    for op in (this.snapshot_op + 1u64)..(limit + 1u64) {
+        let idx = op - this.snapshot_op - 1u64
+        if idx >= this.slots.len() {
             return true
         }
-        match this.slots[op - 1u64] {
+        match this.slots[idx] {
             .Present { .. } => {}
             _ => return true
         }
@@ -357,20 +537,25 @@ pub fn Replica.has_corrupt_or_gap(this: Replica, target_op: u64) -> bool {
     false
 }
 
-/// Returns the checksum of entry `op` (or `HASH_ZERO` for `op == 0`), if present and intact.
+/// Returns the checksum of entry `op` (`HASH_ZERO` for `op == 0`, `snapshot_checksum` for `op == snapshot_op`), if intact.
 pub fn Replica.checksum_at(this: Replica, op: u64) -> Option<wire.Hash128> {
     if op == 0u64 { return .Some(wire.HASH_ZERO) }
-    if op > this.slots.len() { return .None }
-    match this.slots[op - 1u64] {
+    if op == this.snapshot_op { return .Some(this.snapshot_checksum) }
+    if op < this.snapshot_op { return .None }
+    let idx = op - this.snapshot_op - 1u64
+    if idx >= this.slots.len() { return .None }
+    match this.slots[idx] {
         .Present { entry } => .Some(entry.checksum)
         _ => .None
     }
 }
 
-/// Returns the entry at `op` if present and intact.
+/// Returns the entry at `op` if present in the uncompacted in-memory log tail.
 pub fn Replica.entry_at(this: Replica, op: u64) -> Option<LogEntry> {
-    if op == 0u64 || op > this.slots.len() { return .None }
-    match this.slots[op - 1u64] {
+    if op <= this.snapshot_op { return .None }
+    let idx = op - this.snapshot_op - 1u64
+    if idx >= this.slots.len() { return .None }
+    match this.slots[idx] {
         .Present { entry } => .Some(entry.clone_entry())
         _ => .None
     }
@@ -404,9 +589,37 @@ pub fn Replica.has_valid_read_lease(this: Replica, now_ms: u64) -> bool {
     fresh >= this.config.quorum()
 }
 
+priv fn cmd_within_limits(cmd: Command) -> bool {
+    match cmd {
+        .Noop => true
+        .Get { key } => std.bytes.of_str(key).len() <= MAX_KEY_LEN
+        .Delete { key } => std.bytes.of_str(key).len() <= MAX_KEY_LEN
+        .Put { key, value } => std.bytes.of_str(key).len() <= MAX_KEY_LEN && value.len() <= MAX_VALUE_LEN
+        .Cas { key, expected, value } => {
+            let exp_ok = match expected {
+                .Some(b) => b.len() <= MAX_VALUE_LEN
+                .None => true
+            }
+            std.bytes.of_str(key).len() <= MAX_KEY_LEN && exp_ok && value.len() <= MAX_VALUE_LEN
+        }
+    }
+}
+
 /// Handles a client request (`Get`, `Put`, `Delete`, `Cas`).
 pub fn Replica.on_client_request(mut this: Replica, req: ClientRequest, now_ms: u64) -> Vec<Action> {
     let actions: Vec<Action> = []
+    if !cmd_within_limits(req.cmd.clone_cmd()) {
+        actions.push(.ReplyClient {
+            reply: ClientReply {
+                client_id: req.client_id,
+                request_num: req.request_num,
+                view: this.view,
+                op: this.commit_num,
+                reply: .Busy,
+            },
+        })
+        return actions
+    }
     if !this.is_primary() {
         actions.push(.ReplyClient {
             reply: ClientReply {
@@ -652,9 +865,36 @@ pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
     actions
 }
 
+priv fn msg_sender_and_view(msg: Msg) -> (u32, Option<u64>) {
+    match msg {
+        .Prepare { from, view, .. } => (from, .Some(view))
+        .PrepareOk { from, view, .. } => (from, .Some(view))
+        .Commit { from, view, .. } => (from, .Some(view))
+        .HeartbeatOk { from, view, .. } => (from, .Some(view))
+        .StartViewChange { from, view, .. } => (from, .Some(view))
+        .DoViewChange { from, view, .. } => (from, .Some(view))
+        .StartView { from, view, .. } => (from, .Some(view))
+        .RequestPrepare { from, view, .. } => (from, .Some(view))
+        .RepairPrepare { from, view, .. } => (from, .Some(view))
+        .Recovery { from, .. } => (from, .None)
+        .RecoveryResponse { from, view, .. } => (from, .Some(view))
+        .InstallSnapshot { from, view, .. } => (from, .Some(view))
+        .InstallSnapshotOk { from, view, .. } => (from, .Some(view))
+    }
+}
+
 /// Processes an inbound VSR protocol message at `now_ms`.
 pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Action> {
     let actions: Vec<Action> = []
+    // Security guard: reject spoofed replica IDs and extreme view-jump DoS attempts.
+    let (sender_id, msg_view_opt) = msg_sender_and_view(msg)
+    if sender_id >= this.config.replica_count { return actions }
+    match msg_view_opt {
+        .Some(mv) => {
+            if mv > this.view + MAX_VIEW_JUMP { return actions }
+        }
+        .None => {}
+    }
     match msg {
         .Prepare { shard_id, view, commit_num, from, entry } => {
             if shard_id != this.config.shard_id { return actions }
@@ -978,6 +1218,28 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
         .RequestPrepare { shard_id, op, from, .. } => {
             if shard_id != this.config.shard_id { return actions }
             if this.status != .Normal { return actions }
+            // If requested op was already compacted into our snapshot, send InstallSnapshot!
+            if op > 0u64 && op <= this.snapshot_op {
+                let kv_bytes = this.store.snapshot_bytes()
+                let snap = Snapshot {
+                    shard_id: this.config.shard_id,
+                    view: this.view,
+                    last_included_op: this.snapshot_op,
+                    last_included_checksum: this.snapshot_checksum,
+                    state_digest: wire.blake3_128(kv_bytes),
+                    kv_bytes,
+                }
+                actions.push(.Send {
+                    to: from,
+                    msg: .InstallSnapshot {
+                        shard_id: this.config.shard_id,
+                        view: this.view,
+                        from: this.config.replica_idx,
+                        snapshot: snap,
+                    },
+                })
+                return actions
+            }
             match this.entry_at(op) {
                 .Some(ent) => {
                     if ent.verify_checksum() {
@@ -998,9 +1260,10 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
 
         .RepairPrepare { shard_id, entry, .. } => {
             if shard_id != this.config.shard_id { return actions }
-            if entry.op == 0u64 || !entry.verify_checksum() { return actions }
-            let was_broken = if entry.op <= this.slots.len() {
-                match this.slots[entry.op - 1u64] {
+            if entry.op <= this.snapshot_op || !entry.verify_checksum() { return actions }
+            let idx = entry.op - this.snapshot_op - 1u64
+            let was_broken = if idx < this.slots.len() {
+                match this.slots[idx] {
                     .Present { entry: existing } => existing.checksum != entry.checksum
                     _ => true
                 }
@@ -1033,6 +1296,26 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
             if shard_id != this.config.shard_id { return actions }
             if this.status != .Normal { return actions }
             let primary_now = this.is_primary()
+            if primary_now && this.snapshot_op > 0u64 {
+                let kv_bytes = this.store.snapshot_bytes()
+                let snap = Snapshot {
+                    shard_id: this.config.shard_id,
+                    view: this.view,
+                    last_included_op: this.snapshot_op,
+                    last_included_checksum: this.snapshot_checksum,
+                    state_digest: wire.blake3_128(kv_bytes),
+                    kv_bytes,
+                }
+                actions.push(.Send {
+                    to: from,
+                    msg: .InstallSnapshot {
+                        shard_id: this.config.shard_id,
+                        view: this.view,
+                        from: this.config.replica_idx,
+                        snapshot: snap,
+                    },
+                })
+            }
             let entries: Vec<LogEntry> = if primary_now { this.collect_intact_entries() } else { [] }
             actions.push(.Send {
                 to: from,
@@ -1084,12 +1367,43 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
                         let p = this.rec_records[pi]
                         this.adopt_view(p.view, now_ms)
                         this.install_log_from_entries(p.op_num, clone_entry_vec(p.entries), mut actions)
-                        this.commit_num = p.commit_num
+                        if p.commit_num > this.commit_num {
+                            this.commit_num = p.commit_num
+                        }
                         this.rec_records = []
                         this.apply_committed_into(mut actions)
                     }
                     .None => {}
                 }
+            }
+        }
+
+        .InstallSnapshot { shard_id, view, from, snapshot } => {
+            if shard_id != this.config.shard_id { return actions }
+            if view < this.view { return actions }
+            if from != this.config.primary_for_view(view) { return actions }
+            if this.install_snapshot(snapshot.clone_snap()) {
+                if this.status != .Recovering {
+                    if view > this.view { this.adopt_view(view, now_ms) }
+                    this.last_primary_ms = now_ms
+                }
+                actions.push(.PersistSnapshot { snapshot: snapshot.clone_snap() })
+                actions.push(.Send {
+                    to: from,
+                    msg: .InstallSnapshotOk {
+                        shard_id: this.config.shard_id,
+                        view: this.view,
+                        op: this.snapshot_op,
+                        from: this.config.replica_idx,
+                    },
+                })
+            }
+        }
+
+        .InstallSnapshotOk { shard_id, view, from, .. } => {
+            if shard_id != this.config.shard_id { return actions }
+            if this.is_primary() && view == this.view && from < this.config.replica_count {
+                this.peer_ack_ms[from.to_u64()] = now_ms
             }
         }
     }
@@ -1189,6 +1503,20 @@ pub fn encode_msg(msg: Msg) -> Vec<u8> {
             w.put_u32_le(from)
             encode_entry_vec(mut w, entries)
         }
+        .InstallSnapshot { shard_id, view, from, snapshot } => {
+            w.put_u8(12u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u32_le(from)
+            encode_snapshot(mut w, snapshot)
+        }
+        .InstallSnapshotOk { shard_id, view, op, from } => {
+            w.put_u8(13u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(view)
+            w.put_u64_le(op)
+            w.put_u32_le(from)
+        }
     }
     w.into_bytes()
 }
@@ -1275,6 +1603,18 @@ pub fn decode_msg(data: [u8]) -> Msg fails { wire.Error } {
         let from = r.read_u32_le()?
         let entries = decode_entry_vec(mut r)?
         .RecoveryResponse { shard_id, view, nonce, is_primary, op_num, commit_num, from, entries }
+    } else if tag == 12u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let snapshot = decode_snapshot(mut r)?
+        .InstallSnapshot { shard_id, view, from, snapshot }
+    } else if tag == 13u8 {
+        let shard_id = r.read_u32_le()?
+        let view = r.read_u64_le()?
+        let op = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        .InstallSnapshotOk { shard_id, view, op, from }
     } else {
         fail wire.Error.InvalidTag
     }
@@ -1289,7 +1629,7 @@ priv fn encode_entry_vec(mut w: wire.Writer, entries: Vec<LogEntry>) {
 
 priv fn decode_entry_vec(mut r: wire.Reader) -> Vec<LogEntry> fails { wire.Error } {
     let n = r.read_u32_le()?.to_u64()
-    if n > 1_000_000u64 { fail wire.Error.PayloadTooLarge }
+    if n > MAX_DECODE_ENTRIES { fail wire.Error.PayloadTooLarge }
     let out: Vec<LogEntry> = Vec.with_capacity(n)
     for _ in 0u64..n {
         out.push(decode_log_entry(mut r)?)
@@ -1340,41 +1680,45 @@ priv fn Replica.start_view_change(mut this: Replica, new_view: u64, now_ms: u64,
 }
 
 priv fn Replica.put_slot_present(mut this: Replica, entry: LogEntry) {
-    if entry.op == 0u64 { return }
-    let op = entry.op
-    if this.slots.len() < op {
-        this.slots.reserve(op - this.slots.len())
-        while this.slots.len() < op {
+    if entry.op <= this.snapshot_op { return }
+    let rel = entry.op - this.snapshot_op
+    if this.slots.len() < rel {
+        this.slots.reserve(rel - this.slots.len())
+        while this.slots.len() < rel {
             this.slots.push(.Empty)
         }
     }
-    this.slots[op - 1u64] = .Present { entry: entry.clone() }
+    this.slots[rel - 1u64] = .Present { entry: entry.clone() }
 }
 
 priv fn Replica.set_slot_corrupt(mut this: Replica, op: u64) {
-    if op == 0u64 { return }
-    if this.slots.len() < op {
-        this.slots.reserve(op - this.slots.len())
-        while this.slots.len() < op {
+    if op <= this.snapshot_op { return }
+    let rel = op - this.snapshot_op
+    if this.slots.len() < rel {
+        this.slots.reserve(rel - this.slots.len())
+        while this.slots.len() < rel {
             this.slots.push(.Empty)
         }
     }
-    this.slots[op - 1u64] = .Corrupt { op }
+    this.slots[rel - 1u64] = .Corrupt { op }
 }
 
 priv fn Replica.install_log_from_entries(mut this: Replica, target_op: u64, entries: Vec<LogEntry>, mut actions: Vec<Action>) {
     // Truncate uncommitted tail beyond target_op if adopting a shorter canonical view log.
-    if target_op < this.slots.len() && target_op >= this.commit_num {
-        let kept: Vec<SlotState> = Vec.with_capacity(target_op)
-        for i in 0u64..target_op {
+    let target_rel = if target_op > this.snapshot_op { target_op - this.snapshot_op } else { 0u64 }
+    if target_rel < this.slots.len() && target_op >= this.commit_num {
+        let kept: Vec<SlotState> = Vec.with_capacity(target_rel)
+        for i in 0u64..target_rel {
             kept.push(clone_slot(this.slots[i]))
         }
         this.slots = kept
     }
-    this.op_num = target_op
+    if target_op > this.snapshot_op {
+        this.op_num = target_op
+    }
     for i in 0u64..entries.len() {
         let e = entries[i].clone_entry()
-        if e.op > 0u64 && e.op <= target_op && e.verify_checksum() {
+        if e.op > this.snapshot_op && e.op <= target_op && e.verify_checksum() {
             let needs_persist = match this.checksum_at(e.op) {
                 .Some(h) => h != e.checksum
                 .None => true
@@ -1390,7 +1734,7 @@ priv fn Replica.install_log_from_entries(mut this: Replica, target_op: u64, entr
 priv fn Replica.heal_gaps_from(mut this: Replica, entries: Vec<LogEntry>, mut actions: Vec<Action>) {
     for i in 0u64..entries.len() {
         let e = entries[i].clone_entry()
-        if e.op > 0u64 && e.op <= this.op_num && e.verify_checksum() {
+        if e.op > this.snapshot_op && e.op <= this.op_num && e.verify_checksum() {
             match this.checksum_at(e.op) {
                 .None => {
                     this.put_slot_present(e.clone_entry())
@@ -1416,13 +1760,14 @@ priv fn Replica.collect_intact_entries(this: Replica) -> Vec<LogEntry> {
 
 priv fn Replica.request_repairs(this: Replica, mut actions: Vec<Action>) {
     let target = if this.commit_num > this.op_num { this.commit_num } else { this.op_num }
-    if target == 0u64 { return }
+    if target <= this.snapshot_op { return }
     let requested = 0u64
-    for op in 1u64..(target + 1u64) {
-        let broken = if op > this.slots.len() {
+    for op in (this.snapshot_op + 1u64)..(target + 1u64) {
+        let idx = op - this.snapshot_op - 1u64
+        let broken = if idx >= this.slots.len() {
             true
         } else {
-            match this.slots[op - 1u64] {
+            match this.slots[idx] {
                 .Present { .. } => false
                 _ => true
             }

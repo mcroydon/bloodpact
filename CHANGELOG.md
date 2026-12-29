@@ -2,6 +2,30 @@
 
 All notable changes to `bloodpact` are documented in this file.
 
+## [0.2.0] — 2026-12-28
+
+### Added
+- **Log Compaction & BLAKE3-Verified Snapshots (`InstallSnapshot` / `InstallSnapshotOk`):**
+  - `vsr.Snapshot` + `Replica.take_snapshot()` / `Replica.install_snapshot()` + `Replica.from_snapshot_and_wal()` with `snapshot_op`-relative log indexing.
+  - Durable atomic `shard_N.snap` (`BPSN` magic + BLAKE3-128 checksum) persistence + WAL truncation in `pkg/wal`, automatic periodic compaction (`--snapshot-threshold`, default `512`), on-demand `POST /v1/admin/snapshot`, and automatic `InstallSnapshot` transfer for lagging or freshly wiped rejoining replicas.
+- **Multi-Format Config Loader (`pkg/config`):** Auto-dispatches `.toml` (default), `.yml`/`.yaml`, and `.json` cluster configs by filename extension.
+- **Live Cluster TUI (`bloodpact --top --target 127.0.0.1:8101`):** Real-time dashboard built on Blood `tui` + `ui.tokens.PackedColor` displaying VSR role/view/op/commit, lease reads, PAR repairs, snapshot compaction counters, SWIM Lifeguard LHM, alive peers, and BLAKE3 state digest.
+
+### Performance
+- **HTTP/1.1 Keep-Alive + Pipelining (`pkg/node`):** Persistent client connections across KV/CAS/admin endpoints.
+- **Cached Shard WAL Append FDs (`pkg/wal`, `pkg/node`):** Eliminates per-write `open`/`close` syscalls.
+- **O(log N) Binary-Search `KvStore` (`pkg/vsr`):** Replaces linear key scan in `KvStore.get`/`KvStore.put`.
+- **Measured 3-Node Local Cluster Speedup (`v0.1.0` -> `v0.2.0`):**
+  - 3-node VSR replicated PUTs (one-shot): `1,949 ops/s` (`p50=0.50ms`, `p99=0.91ms`) -> **`3,898 ops/s` (`p50=0.22ms`, `p99=0.58ms`)** (**2.0× faster**).
+  - 3-node VSR replicated PUTs (Keep-Alive): **`p50=0.10ms`, `p99=0.20ms`** (**5× lower median latency**).
+  - 3-node Linearizable Lease GETs (Keep-Alive): `10,503 ops/s` (`p50=0.09ms`) -> **`18,067 ops/s` (`p50=0.05ms`, `p99=0.08ms`)**.
+
+### Security
+- **Fault-Injection Gating:** `/v1/admin/corrupt` now returns `403 Forbidden` by default unless explicitly opted in via `--enable-fault-injection`.
+- **Optional Cluster Auth Token (`--cluster-token`):** Enforces constant-time `wire.ct_eq_str` validation on both HTTP (`X-Cluster-Token`) and peer wire frames.
+- **DoS & Wire Hardening:** Enforces `MAX_VIEW_JUMP = 10_000`, `from < replica_count` sender validation, `MAX_DECODE_ENTRIES = 65_536`, `MAX_KEY_LEN = 4_096`, `MAX_VALUE_LEN = 1 MiB`, `MAX_HTTP_HEADER_BYTES = 16 KiB` (`431`), `MAX_PEER_RX_BYTES = 16 MiB + 64 KiB`, and Slowloris header timeout (`10s`) / idle connection sweep (`30s`).
+- **Verification:** `0` lint findings, `23/23` Blood unit/DST/security/TUI tests, `8/8` live multi-node Jepsen, Security, Snapshot & PAR probes passing.
+
 ## [0.1.0] — 2026-12-28
 
 Initial public release built and verified on **Blood `0.0.26`** (MIT License, `0 unsafe`, `0` lint findings).

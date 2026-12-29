@@ -11,6 +11,7 @@
 namespace wal;
 
 pub const WAL_MAGIC: u32 = 0x4c575042u32 // "BPWL" little-endian
+pub const SNAP_MAGIC: u32 = 0x4e535042u32 // "BPSN" little-endian
 pub const WAL_RECORD_HDR: u64 = 20u64
 pub const MAX_WAL_RECORD: u64 = 8_388_608u64 // 8 MiB
 
@@ -109,9 +110,81 @@ pub fn scan_bytes(raw: [u8]) -> LoadResult {
     LoadResult { entries, corrupt_ops, truncated_tail_bytes: trunc_bytes }
 }
 
-/// Ensures `dir` exists (ignoring `AlreadyExists`) and returns the shard WAL path.
+/// Returns the shard WAL path.
 pub fn shard_wal_path(data_dir: str, shard_id: u32) -> str {
     "${data_dir}/shard_${shard_id}.wal"
+}
+
+/// Returns the shard snapshot path.
+pub fn shard_snapshot_path(data_dir: str, shard_id: u32) -> str {
+    "${data_dir}/shard_${shard_id}.snap"
+}
+
+/// Persists a BLAKE3-128 verified snapshot atomically to disk.
+pub fn write_snapshot(path: str, snap: vsr.Snapshot) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let body_w = wire.Writer.new()
+    vsr.encode_snapshot(mut body_w, snap)
+    let body = body_w.into_bytes()
+    let digest = wire.blake3_128(body)
+    let out = wire.Writer.with_capacity(20u64 + body.len())
+    out.put_u32_le(SNAP_MAGIC)
+    out.put_hash128(digest)
+    for i in 0u64..body.len() { out.put_u8(body[i]) }
+    std.sys.Fs.write_durable(path, out.into_bytes(), .Ordered)?
+}
+
+/// Loads and verifies a persisted snapshot from disk. Returns `.None` if absent or corrupt.
+pub fn load_snapshot(path: str) -> Option<vsr.Snapshot> needs { std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if raw.len() < 20u64 { return .None }
+    let r = wire.Reader.new(raw)
+    let parsed: Option<vsr.Snapshot> = try {
+        let magic = r.read_u32_le()?
+        if magic != SNAP_MAGIC { return .None }
+        let expected = r.read_hash128()?
+        let body = raw[20u64..raw.len()]
+        if wire.blake3_128(body) != expected { return .None }
+        let br = wire.Reader.new(body)
+        .Some(vsr.decode_snapshot(mut br)?)
+    } catch {
+        wire.Error.Truncated => .None
+        wire.Error.BadMagic => .None
+        wire.Error.ChecksumMismatch => .None
+        wire.Error.PayloadTooLarge => .None
+        wire.Error.InvalidTag => .None
+        wire.Error.InvalidUtf8 => .None
+    }
+    parsed
+}
+
+/// Truncates a WAL file cleanly after a durable snapshot has been written.
+pub fn truncate_wal(path: str) needs { std.sys.Fs } {
+    let empty: [u8; 0] = []
+    let _ = try { std.sys.Fs.write_durable(path, empty, .Ordered)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens a shard WAL file in append mode and returns its raw FD for zero-open-overhead appends.
+pub fn open_append_fd(path: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    std.os.into_raw(move fd)
+}
+
+/// Appends one checksummed WAL record to an already-open append FD (eliminates 2 syscalls/op!).
+pub fn append_entry_fd(raw_fd: i32, entry: vsr.LogEntry, sync_disk: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rec = encode_record(entry)
+    let fd = std.os.from_raw(raw_fd)
+    let res: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, rec)?
+        if sync_disk {
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        .Ok(true)
+    } catch { e => .Err(e) }
+    let _ = std.os.into_raw(move fd)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
 }
 
 /// Ensures `data_dir` exists on disk.

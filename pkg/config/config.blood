@@ -1,0 +1,333 @@
+/// Multi-format cluster configuration loader for `bloodpact` (`.toml`, `.yml`/`.yaml`, `.json`).
+namespace config;
+
+@derive(Copy, Eq)
+pub enum Format {
+    Toml
+    Yaml
+    Json
+}
+
+pub struct Error {
+    pub detail: str
+}
+
+pub struct PeerSpec {
+    pub id: u32
+    pub peer_host: str
+    pub peer_port: u16
+    pub http_addr: str
+}
+
+pub struct Config {
+    pub node_id: u32
+    pub http_host: str
+    pub http_port: u16
+    pub peer_host: str
+    pub peer_port: u16
+    pub data_dir: str
+    pub num_shards: u32
+    pub sync_wal: bool
+    pub cluster_token: str
+    pub enable_fault_injection: bool
+    pub snapshot_threshold: u64
+    pub peers: Vec<PeerSpec>
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        node_id: 0u32,
+        http_host: "127.0.0.1",
+        http_port: 8100u16,
+        peer_host: "127.0.0.1",
+        peer_port: 7100u16,
+        data_dir: "",
+        num_shards: 1u32,
+        sync_wal: true,
+        cluster_token: "",
+        enable_fault_injection: false,
+        snapshot_threshold: 512u64,
+        peers: [],
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 65u8 && c <= 90u8 { out.push(c + 32u8) } else { out.push(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn detect_format(path: str) -> Format fails { Error } {
+    let lower = to_ascii_lower(path)
+    if lower.ends_with(".toml") { return .Toml }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { return .Yaml }
+    if lower.ends_with(".json") { return .Json }
+    fail Error { detail: "unsupported config extension for '${path}' (expected .toml, .yml, .yaml, or .json)" }
+}
+
+pub fn load_file(path: str) -> Config needs { std.sys.Fs } fails { Error } {
+    let fmt = detect_format(path)?
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        err => fail Error { detail: "failed to read config '${path}': ${err.kind}" }
+    }
+    parse_config(std.text.from_utf8_lossy(raw), fmt)?
+}
+
+pub fn parse_config(text: str, format: Format) -> Config fails { Error } {
+    match format {
+        .Toml => parse_toml_config(text)?
+        .Yaml => parse_yaml_config(text)?
+        .Json => parse_json_config(text)?
+    }
+}
+
+priv fn parse_hp(raw: str) -> (str, u16) fails { Error } {
+    let b = std.bytes.of_str(raw.trim())
+    let col: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(ci) = col else { fail Error { detail: "invalid host:port '${raw}'" } }
+    if ci == 0u64 || ci + 1u64 >= b.len() { fail Error { detail: "invalid host:port '${raw}'" } }
+    let h = std.text.from_utf8_lossy(b[0u64..ci])
+    let ps = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(ps)? } catch {
+        std.Malformed { .. } => fail Error { detail: "invalid port in '${raw}'" }
+        std.Overflow { .. } => fail Error { detail: "port out of range in '${raw}'" }
+    }
+    if p == 0u64 || p > 65535u64 { fail Error { detail: "port out of range in '${raw}'" } }
+    (h, p.to_u16())
+}
+
+priv fn apply_str_kv(mut cfg: Config, key: str, val: str) fails { Error } {
+    if key == "http" || key == "http_listen" {
+        let (h, p) = parse_hp(val)?
+        cfg.http_host = h
+        cfg.http_port = p
+    } else if key == "peer" || key == "peer_listen" {
+        let (h, p) = parse_hp(val)?
+        cfg.peer_host = h
+        cfg.peer_port = p
+    } else if key == "data_dir" || key == "data" {
+        cfg.data_dir = val.clone()
+    } else if key == "cluster_token" {
+        cfg.cluster_token = val.clone()
+    } else {
+        fail Error { detail: "unknown string config key '${key}'" }
+    }
+}
+
+priv fn apply_int_kv(mut cfg: Config, key: str, v: i64) fails { Error } {
+    if key == "id" || key == "node_id" {
+        if v < 0i64 || v > 1024i64 { fail Error { detail: "invalid node_id ${v}" } }
+        cfg.node_id = v.to_u32()
+    } else if key == "shards" || key == "num_shards" {
+        if v <= 0i64 || v > 256i64 { fail Error { detail: "invalid shards ${v}" } }
+        cfg.num_shards = v.to_u32()
+    } else if key == "snapshot_threshold" {
+        if v < 0i64 { fail Error { detail: "invalid snapshot_threshold ${v}" } }
+        cfg.snapshot_threshold = v.to_u64()
+    } else {
+        fail Error { detail: "unknown integer config key '${key}'" }
+    }
+}
+
+priv fn apply_bool_kv(mut cfg: Config, key: str, v: bool) fails { Error } {
+    if key == "sync_wal" {
+        cfg.sync_wal = v
+    } else if key == "enable_fault_injection" {
+        cfg.enable_fault_injection = v
+    } else {
+        fail Error { detail: "unknown boolean config key '${key}'" }
+    }
+}
+
+priv fn apply_toml_entries(mut cfg: Config, entries: Vec<toml.Entry>) fails { Error } {
+    for i in 0u64..entries.len() {
+        let k = entries[i].key.clone()
+        match entries[i].value {
+            .Str { v } => apply_str_kv(mut cfg, k, v)?
+            .Int { v } => apply_int_kv(mut cfg, k, v)?
+            .Bool { v } => apply_bool_kv(mut cfg, k, v)?
+            .Array { items } => {
+                if k == "peers" {
+                    for j in 0u64..items.len() {
+                        match items[j] {
+                            .Table { entries: pe } => {
+                                let pid = 0u32
+                                let paddr = ""
+                                let haddr = ""
+                                for m in 0u64..pe.len() {
+                                    if pe[m].key == "id" {
+                                        match pe[m].value { .Int { v } => pid = v.to_u32(), _ => {} }
+                                    } else if pe[m].key == "peer" {
+                                        match pe[m].value { .Str { v } => paddr = v.clone(), _ => {} }
+                                    } else if pe[m].key == "http" {
+                                        match pe[m].value { .Str { v } => haddr = v.clone(), _ => {} }
+                                    }
+                                }
+                                let (ph, pp) = parse_hp(paddr)?
+                                cfg.peers.push(PeerSpec { id: pid, peer_host: ph, peer_port: pp, http_addr: haddr })
+                            }
+                            _ => fail Error { detail: "TOML [[peers]] items must be tables" }
+                        }
+                    }
+                } else {
+                    fail Error { detail: "unknown TOML array '${k}'" }
+                }
+            }
+            .Table { entries: sub } => {
+                if k == "node" || k == "cluster" || k == "security" {
+                    let sub_owned = sub.clone()
+                    apply_toml_entries(mut cfg, sub_owned)?
+                } else {
+                    fail Error { detail: "unknown TOML section '[${k}]'" }
+                }
+            }
+            _ => fail Error { detail: "unsupported TOML value type for '${k}'" }
+        }
+    }
+}
+
+priv fn parse_toml_config(text: str) -> Config fails { Error } {
+    let val = try { toml.parse(text)? } catch {
+        e => fail Error { detail: "TOML parse error at ${e.line}:${e.col}" }
+    }
+    let cfg = Config.default()
+    match val {
+        .Table { entries } => apply_toml_entries(mut cfg, entries)?
+        _ => fail Error { detail: "TOML root must be a table" }
+    }
+    cfg
+}
+
+priv fn apply_yaml_mapping(mut cfg: Config, doc: yaml.Doc, node: yaml.NodeId) fails { Error } {
+    let skeys: [str; 7] = ["http", "http_listen", "peer", "peer_listen", "data_dir", "data", "cluster_token"]
+    for k in skeys {
+        if doc.get(node, k) is .Some(nid) {
+            if doc.as_str(nid) is .Some(sv) { apply_str_kv(mut cfg, k, sv)? }
+        }
+    }
+    let ikeys: [str; 5] = ["id", "node_id", "shards", "num_shards", "snapshot_threshold"]
+    for k in ikeys {
+        if doc.get(node, k) is .Some(nid) {
+            if doc.as_i64(nid) is .Some(iv) { apply_int_kv(mut cfg, k, iv)? }
+        }
+    }
+    let bkeys: [str; 2] = ["sync_wal", "enable_fault_injection"]
+    for k in bkeys {
+        if doc.get(node, k) is .Some(nid) {
+            if doc.as_bool(nid) is .Some(bv) { apply_bool_kv(mut cfg, k, bv)? }
+        }
+    }
+    if doc.get(node, "peers") is .Some(pnid) {
+        let idx = 0u64
+        while doc.at(pnid, idx) is .Some(item) {
+            let pid = 0u32
+            let paddr = ""
+            let haddr = ""
+            if doc.get(item, "id") is .Some(v) {
+                if doc.as_i64(v) is .Some(n) { pid = n.to_u32() }
+            }
+            if doc.get(item, "peer") is .Some(v) {
+                if doc.as_str(v) is .Some(s) { paddr = s }
+            }
+            if doc.get(item, "http") is .Some(v) {
+                if doc.as_str(v) is .Some(s) { haddr = s }
+            }
+            let (ph, pp) = parse_hp(paddr)?
+            cfg.peers.push(PeerSpec { id: pid, peer_host: ph, peer_port: pp, http_addr: haddr })
+            idx = idx + 1u64
+        }
+    }
+}
+
+priv fn parse_yaml_config(text: str) -> Config fails { Error } {
+    let doc = try { yaml.parse(text)? } catch {
+        e => fail Error { detail: "YAML parse error at ${e.line}:${e.col}" }
+    }
+    let cfg = Config.default()
+    let .Some(root) = doc.root_id() else { return cfg }
+    apply_yaml_mapping(mut cfg, doc, root)?
+    let secs: [str; 3] = ["node", "cluster", "security"]
+    for s in secs {
+        if doc.get(root, s) is .Some(sec) { apply_yaml_mapping(mut cfg, doc, sec)? }
+    }
+    cfg
+}
+
+priv fn apply_json_object(mut cfg: Config, mut cur: std.json.Cursor) fails { Error } {
+    let err_msg: Option<str> = .None
+    let _ = try {
+        while cur.next_field()? is .Some(f) {
+            let key = std.text.from_utf8_lossy(f.key_raw)
+            let vk = f.value.kind()?
+            match vk {
+                .Str => {
+                    let sv = f.value.as_str()?
+                    let _ = try { apply_str_kv(mut cfg, key, sv)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                }
+                .Number => {
+                    let iv = f.value.as_i64()?
+                    let _ = try { apply_int_kv(mut cfg, key, iv)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                }
+                .Bool => {
+                    let bv = f.value.as_bool()?
+                    let _ = try { apply_bool_kv(mut cfg, key, bv)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                }
+                .Object => {
+                    if key == "node" || key == "cluster" || key == "security" {
+                        let sub = f.value
+                        let _ = try { apply_json_object(mut cfg, mut sub)?; true } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                    }
+                }
+                .Array => {
+                    if key == "peers" {
+                        let arr = f.value
+                        while arr.next_elem()? is .Some(el) {
+                            let el_cur = el
+                            if el_cur.kind()? is .Object {
+                                let pid = 0u32
+                                let paddr = ""
+                                let haddr = ""
+                                while el_cur.next_field()? is .Some(pf) {
+                                    let pk = std.text.from_utf8_lossy(pf.key_raw)
+                                    let pv = pf.value.kind()?
+                                    if pk == "id" && (pv is .Number) { pid = pf.value.as_i64()?.to_u32() }
+                                    else if pk == "peer" && (pv is .Str) { paddr = pf.value.as_str()? }
+                                    else if pk == "http" && (pv is .Str) { haddr = pf.value.as_str()? }
+                                }
+                                let _ = try {
+                                    let (ph, pp) = parse_hp(paddr)?
+                                    cfg.peers.push(PeerSpec { id: pid, peer_host: ph, peer_port: pp, http_addr: haddr })
+                                    true
+                                } catch { Error { detail } => { err_msg = .Some(detail); false } }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if err_msg.is_some() { break }
+        }
+        true
+    } catch {
+        e => fail Error { detail: "JSON parse error at byte ${e.at}" }
+    }
+    if err_msg is .Some(m) { fail Error { detail: m } }
+}
+
+priv fn parse_json_config(text: str) -> Config fails { Error } {
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw)
+    let cfg = Config.default()
+    let is_obj = try { cur.kind()? is .Object } catch { e => fail Error { detail: "JSON parse error at byte ${e.at}" } }
+    if !is_obj { fail Error { detail: "JSON config root must be an object" } }
+    apply_json_object(mut cfg, mut cur)?
+    cfg
+}

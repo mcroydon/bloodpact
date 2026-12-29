@@ -1,7 +1,7 @@
 /// Deterministic binary framing, integrity checksums, and hash-chaining primitives for `bloodpact`.
 Package {
     name: "wire"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
     test_caps: []

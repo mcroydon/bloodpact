@@ -90,3 +90,34 @@ test "vsr: wire encode/decode round-trip for Prepare and StartView" {
         _ => assert(false)
     }
 }
+
+test "security: spoofed sender, extreme view-jump DoS, tampered snapshot, and oversized key rejected" {
+    let r = Replica.new(Config.default(0u32, 0u32, 3u32))
+
+    // 1. Spoofed sender ID (>= replica_count) ignored.
+    let acts1 = r.on_message(.StartViewChange { shard_id: 0u32, view: 1u64, from: 99u32 }, 100u64)
+    assert(acts1.is_empty() && r.view == 0u64 && r.status == .Normal)
+
+    // 2. Extreme view-jump DoS (> view + MAX_VIEW_JUMP) rejected.
+    let acts2 = r.on_message(.StartViewChange { shard_id: 0u32, view: 999_999_999u64, from: 1u32 }, 100u64)
+    assert(acts2.is_empty() && r.view == 0u64 && r.status == .Normal)
+
+    // 3. Tampered snapshot BLAKE3 digest rejected.
+    let bad_snap = Snapshot {
+        shard_id: 0u32,
+        view: 0u64,
+        last_included_op: 5u64,
+        last_included_checksum: wire.HASH_ZERO,
+        state_digest: wire.Hash128 { lo: 0xdeadbeefu64, hi: 0x1234u64 },
+        kv_bytes: [0u8, 0u8, 0u8, 0u8],
+    }
+    assert(!bad_snap.verify())
+    assert(!r.install_snapshot(bad_snap))
+    assert(r.snapshot_op == 0u64)
+
+    // 4. Oversized key (> MAX_KEY_LEN) rejected with Busy without touching log.
+    let big_b: Vec<u8> = Vec.filled(MAX_KEY_LEN + 10u64, 97u8)
+    let big_k = std.text.from_utf8_lossy(big_b)
+    let acts4 = r.on_client_request(ClientRequest { client_id: 1u64, request_num: 1u64, cmd: .Get { key: big_k } }, 100u64)
+    assert(acts4.len() == 1u64 && r.op_num == 0u64)
+}

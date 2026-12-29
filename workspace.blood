@@ -7,6 +7,7 @@ Workspace {
         "pkg/multivsr",
         "pkg/sim",
         "pkg/wal",
+        "pkg/config",
         "pkg/node",
         "app/bloodpact",
     ]

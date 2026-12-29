@@ -1,12 +1,17 @@
-/// `bloodpact` CLI & cluster node binary.
+/// `bloodpact` CLI, cluster node daemon (`bloodpact node`), and live cluster TUI (`bloodpact --top`).
 Package {
     name: "bloodpact"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     entry: "bloodpact.main"
+    ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "wire", caps: [] }
+        Dep { name: "config", caps: [.Fs] }
         Dep { name: "node", caps: [.Clock, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
     ]
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]

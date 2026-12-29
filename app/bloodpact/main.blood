@@ -1,32 +1,23 @@
-/// `bloodpact` CLI & live VSR + PAR + SWIM/Lifeguard cluster node.
-///
-/// Usage:
-///   bloodpact node --id 0 --http 127.0.0.1:8101 --peer 127.0.0.1:7101 \
-///     --peers 0=127.0.0.1:7101,1=127.0.0.1:7102,2=127.0.0.1:7103 \
-///     --http-peers 0=127.0.0.1:8101,1=127.0.0.1:8102,2=127.0.0.1:8103 \
-///     --data ./data/n0 --shards 1 [--no-sync]
+/// `bloodpact` CLI, live VSR+PAR+SWIM cluster node, and live cluster dashboard (`bloodpact --top`).
 namespace bloodpact;
 
 priv fn parse_host_port(addr: str) -> Option<(str, u16)> {
     let b = std.bytes.of_str(addr)
-    let colon: Option<u64> = .None
-    for i in 0u64..b.len() {
-        if b[i] == 58u8 { colon = .Some(i) }
+    let colon: Option<u64> = for i in 0u64..b.len() {
+        if b[i] == 58u8 { break .Some(i) }
+    } else {
+        .None
     }
-    match colon {
-        .Some(ci) => {
-            if ci == 0u64 || ci + 1u64 >= b.len() { return .None }
-            let host = std.text.from_utf8_lossy(b[0u64..ci])
-            let port_s = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
-            let p = try { std.num.parse_u64(port_s)? } catch {
-                std.Malformed { .. } => return .None
-                std.Overflow { .. } => return .None
-            }
-            if p == 0u64 || p > 65535u64 { return .None }
-            .Some((host, p.to_u16()))
-        }
-        .None => .None
+    let .Some(ci) = colon else { return .None }
+    if ci == 0u64 || ci + 1u64 >= b.len() { return .None }
+    let host = std.text.from_utf8_lossy(b[0u64..ci])
+    let port_s = std.text.from_utf8_lossy(b[(ci + 1u64)..b.len()])
+    let p = try { std.num.parse_u64(port_s)? } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
     }
+    if p == 0u64 || p > 65535u64 { return .None }
+    .Some((host, p.to_u16()))
 }
 
 priv fn parse_peers_list(peers_arg: str, http_peers_arg: str) -> Vec<node.PeerEndpoint> {
@@ -70,16 +61,32 @@ priv fn out_ln(s: str) needs { std.sys.Stdio } {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    out_ln("bloodpact ${wire.BLOODPACT_VERSION} — SWIM+Lifeguard & VSR+PAR Distributed Consensus")
+    out_ln("bloodpact ${wire.BLOODPACT_VERSION} — SWIM+Lifeguard & Multi-VSR+PAR Distributed Consensus")
     out_ln("Usage:")
-    out_ln("  bloodpact node --id <N> --http <host:port> --peer <host:port> [--peers 0=h:p,...] [--http-peers 0=h:p,...] [--data <dir>] [--shards <S>] [--no-sync]")
+    out_ln("  bloodpact node [--config cluster.{toml,yml,json}] --id <N> --http <h:p> --peer <h:p>")
+    out_ln("                 [--peers 0=h:p,...] [--http-peers 0=h:p,...] [--data <dir>] [--shards <S>]")
+    out_ln("                 [--cluster-token <tok>] [--snapshot-threshold <N>] [--enable-fault-injection] [--no-sync]")
+    out_ln("  bloodpact --top [--target 127.0.0.1:8101]")
     out_ln("  bloodpact --version")
 }
 
 pub fn main() -> u8 needs {
     std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
 } {
-    let args = std.os.args()
+    provide {
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+    } {
+        run_main(std.os.args())
+    }
+}
+
+priv fn run_main(args: Vec<str>) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage()
         return 0u8
@@ -88,35 +95,94 @@ pub fn main() -> u8 needs {
         out_ln("bloodpact ${wire.BLOODPACT_VERSION}")
         return 0u8
     }
+    if args[0] == "--top" || args[0] == "top" {
+        let target = "127.0.0.1:8101"
+        let i = 1u64
+        while i < args.len() {
+            if args[i] == "--target" && i + 1u64 < args.len() {
+                target = args[i + 1u64].clone()
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        }
+        let .Some((h, p)) = parse_host_port(target) else {
+            std.sys.Stdio.eprintln("bloodpact --top: invalid --target '${target}'")
+            return 2u8
+        }
+        return run_top_dashboard(h, p)
+    }
     if args[0] != "node" {
         std.sys.Stdio.eprintln("bloodpact: unknown command '${args[0]}'")
         print_usage()
         return 2u8
     }
 
-    let node_id = 0u32
-    let http_bind = "127.0.0.1:8100"
-    let peer_bind = "127.0.0.1:7100"
+    // Load optional config file first so CLI flags override file settings.
+    let cfg_path = ""
+    let ci = 1u64
+    while ci < args.len() {
+        if (args[ci] == "--config" || args[ci] == "-c") && ci + 1u64 < args.len() {
+            cfg_path = args[ci + 1u64].clone()
+            ci = ci + 2u64
+        } else { ci = ci + 1u64 }
+    }
+    let base = if !cfg_path.is_empty() {
+        try { config.load_file(cfg_path)? } catch {
+            config.Error { detail } => {
+                std.sys.Stdio.eprintln("bloodpact: ${detail}")
+                return 2u8
+            }
+        }
+    } else {
+        config.Config.default()
+    }
+
+    let node_id = base.node_id
+    let http_host = base.http_host.clone()
+    let http_port = base.http_port
+    let peer_host = base.peer_host.clone()
+    let peer_port = base.peer_port
+    let data_dir = base.data_dir.clone()
+    let num_shards = base.num_shards
+    let sync_wal = base.sync_wal
+    let cluster_token = base.cluster_token.clone()
+    let enable_fault_injection = base.enable_fault_injection
+    let snapshot_threshold = base.snapshot_threshold
+    let peers: Vec<node.PeerEndpoint> = []
+    for pi in 0u64..base.peers.len() {
+        let bp = base.peers[pi]
+        peers.push(node.PeerEndpoint {
+            id: bp.id,
+            peer_host: bp.peer_host.clone(),
+            peer_port: bp.peer_port,
+            http_addr: bp.http_addr.clone(),
+        })
+    }
+
     let peers_arg = ""
     let http_peers_arg = ""
-    let data_dir = ""
-    let num_shards = 1u32
-    let sync_wal = true
 
     let i = 1u64
     while i < args.len() {
         let a = args[i]
-        if a == "--id" && i + 1u64 < args.len() {
-            node_id = (try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => 0u64
-                std.Overflow { .. } => 0u64
-            }).to_u32()
+        if (a == "--config" || a == "-c") && i + 1u64 < args.len() { i = i + 2u64 }
+        else if a == "--id" && i + 1u64 < args.len() {
+            node_id = (try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u32()
             i = i + 2u64
         } else if a == "--http" && i + 1u64 < args.len() {
-            http_bind = args[i + 1u64].clone()
+            let .Some((h, p)) = parse_host_port(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodpact: invalid --http '${args[i + 1u64]}'")
+                return 2u8
+            }
+            http_host = h
+            http_port = p
             i = i + 2u64
         } else if a == "--peer" && i + 1u64 < args.len() {
-            peer_bind = args[i + 1u64].clone()
+            let .Some((h, p)) = parse_host_port(args[i + 1u64]) else {
+                std.sys.Stdio.eprintln("bloodpact: invalid --peer '${args[i + 1u64]}'")
+                return 2u8
+            }
+            peer_host = h
+            peer_port = p
             i = i + 2u64
         } else if a == "--peers" && i + 1u64 < args.len() {
             peers_arg = args[i + 1u64].clone()
@@ -128,11 +194,17 @@ pub fn main() -> u8 needs {
             data_dir = args[i + 1u64].clone()
             i = i + 2u64
         } else if a == "--shards" && i + 1u64 < args.len() {
-            num_shards = (try { std.num.parse_u64(args[i + 1u64])? } catch {
-                std.Malformed { .. } => 1u64
-                std.Overflow { .. } => 1u64
-            }).to_u32()
+            num_shards = (try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }).to_u32()
             i = i + 2u64
+        } else if a == "--cluster-token" && i + 1u64 < args.len() {
+            cluster_token = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--snapshot-threshold" && i + 1u64 < args.len() {
+            snapshot_threshold = try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 512u64, std.Overflow { .. } => 512u64 }
+            i = i + 2u64
+        } else if a == "--enable-fault-injection" {
+            enable_fault_injection = true
+            i = i + 1u64
         } else if a == "--no-sync" {
             sync_wal = false
             i = i + 1u64
@@ -141,27 +213,25 @@ pub fn main() -> u8 needs {
         }
     }
 
-    let .Some((hhost, hport)) = parse_host_port(http_bind) else {
-        std.sys.Stdio.eprintln("bloodpact: invalid --http '${http_bind}'")
-        return 2u8
+    if !peers_arg.is_empty() {
+        peers = parse_peers_list(peers_arg, http_peers_arg)
     }
-    let .Some((phost, pport)) = parse_host_port(peer_bind) else {
-        std.sys.Stdio.eprintln("bloodpact: invalid --peer '${peer_bind}'")
-        return 2u8
-    }
-    let peers = parse_peers_list(peers_arg, http_peers_arg)
-    let config = node.Config {
+
+    let cfg = node.Config {
         node_id,
-        http_host: hhost,
-        http_port: hport,
-        peer_host: phost,
-        peer_port: pport,
+        http_host,
+        http_port,
+        peer_host,
+        peer_port,
         data_dir,
         num_shards,
         sync_wal,
+        cluster_token,
+        enable_fault_injection,
+        snapshot_threshold,
         peers,
     }
-    try { node.run(config)? } catch {
+    try { node.run(cfg)? } catch {
         node.RunError { detail } => {
             std.sys.Stdio.eprintln("bloodpact: ${detail}")
             1u8

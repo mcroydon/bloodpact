@@ -138,30 +138,35 @@ pub fn KvStore.new() -> KvStore {
     KvStore { entries: [] }
 }
 
-pub fn KvStore.get(this: KvStore, key: str) -> Option<Vec<u8>> {
-    for i in 0u64..this.entries.len() {
-        if this.entries[i].key == key {
-            return .Some(wire.clone_bytes(this.entries[i].value))
+priv fn KvStore.lower_bound(this: KvStore, key: str) -> u64 {
+    let lo = 0u64
+    let hi = this.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if this.entries[mid].key < key {
+            lo = mid + 1u64
+        } else {
+            hi = mid
         }
+    }
+    lo
+}
+
+pub fn KvStore.get(this: KvStore, key: str) -> Option<Vec<u8>> {
+    let idx = this.lower_bound(key)
+    if idx < this.entries.len() && this.entries[idx].key == key {
+        return .Some(wire.clone_bytes(this.entries[idx].value))
     }
     .None
 }
 
 pub fn KvStore.put(mut this: KvStore, key: str, value: Vec<u8>) {
-    for i in 0u64..this.entries.len() {
-        if this.entries[i].key == key {
-            this.entries[i].value = wire.clone_bytes(value)
-            return
-        }
+    let insert_at = this.lower_bound(key)
+    if insert_at < this.entries.len() && this.entries[insert_at].key == key {
+        this.entries[insert_at].value = wire.clone_bytes(value)
+        return
     }
-    // Insert keeping sorted order by key for deterministic digests and prefix scans.
-    let insert_at = this.entries.len()
-    for i in 0u64..this.entries.len() {
-        if key < this.entries[i].key {
-            insert_at = i
-            break
-        }
-    }
+    // Insert keeping sorted order by key for deterministic digests and O(log N) lookup.
     this.entries.push(KvPair { key: key.clone(), value: wire.clone_bytes(value) })
     let cur = this.entries.len() - 1u64
     while cur > insert_at {

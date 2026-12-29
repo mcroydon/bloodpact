@@ -2,7 +2,7 @@
 /// and Highest Random Weight (HRW) node placement ring.
 Package {
     name: "swim"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     deps: [
         Dep { name: "wire", caps: [] }

@@ -1,0 +1,319 @@
+/// Live cluster TUI dashboard (`bloodpact --top --target 127.0.0.1:8101`) built on Blood `tui` + `ui.tokens`.
+namespace bloodpact;
+
+priv const TOP_POLL_NS: u64 = 500_000_000u64
+priv const KEY_Q: u32 = 113u32
+priv const KEY_UPPER_Q: u32 = 81u32
+priv const KEY_C: u32 = 99u32
+priv const KEY_R: u32 = 114u32
+
+@derive(Copy)
+pub enum TopMsg {
+    Noop
+}
+
+pub struct TopState {
+    pub target: str
+    pub connected: bool
+    pub version: str
+    pub node_id: u64
+    pub shards: u64
+    pub view: u64
+    pub status: str
+    pub primary: u64
+    pub is_primary: bool
+    pub op: u64
+    pub commit: u64
+    pub applied: u64
+    pub snapshot_op: u64
+    pub snapshots_taken: u64
+    pub snapshots_installed: u64
+    pub log_in_memory: u64
+    pub par_repairs: u64
+    pub lease_reads: u64
+    pub swim_lhm: u64
+    pub alive_peers: u64
+    pub digest: str
+    pub notice: str
+}
+
+pub fn TopState.new(target: str) -> TopState {
+    TopState {
+        target: target.clone(),
+        connected: false,
+        version: "-",
+        node_id: 0u64,
+        shards: 1u64,
+        view: 0u64,
+        status: "unknown",
+        primary: 0u64,
+        is_primary: false,
+        op: 0u64,
+        commit: 0u64,
+        applied: 0u64,
+        snapshot_op: 0u64,
+        snapshots_taken: 0u64,
+        snapshots_installed: 0u64,
+        log_in_memory: 0u64,
+        par_repairs: 0u64,
+        lease_reads: 0u64,
+        swim_lhm: 0u64,
+        alive_peers: 0u64,
+        digest: "-",
+        notice: "live (500ms refresh) — q quit, r refresh",
+    }
+}
+
+pub fn TopState.apply_health_json(mut st: TopState, json_text: str) {
+    let raw = std.bytes.of_str(json_text)
+    let cur = std.json.Cursor.new(raw)
+    let ok = try {
+        if !(cur.kind()? is .Object) { return }
+        while cur.next_field()? is .Some(f) {
+            let k = std.text.from_utf8_lossy(f.key_raw)
+            let vk = f.value.kind()?
+            if k == "version" && (vk is .Str) { st.version = f.value.as_str()? }
+            else if k == "node_id" && (vk is .Number) { st.node_id = f.value.as_i64()?.to_u64() }
+            else if k == "shards" && (vk is .Number) { st.shards = f.value.as_i64()?.to_u64() }
+            else if k == "view" && (vk is .Number) { st.view = f.value.as_i64()?.to_u64() }
+            else if k == "status" && (vk is .Str) { st.status = f.value.as_str()? }
+            else if k == "primary" && (vk is .Number) { st.primary = f.value.as_i64()?.to_u64() }
+            else if k == "is_primary" && (vk is .Bool) { st.is_primary = f.value.as_bool()? }
+            else if k == "op" && (vk is .Number) { st.op = f.value.as_i64()?.to_u64() }
+            else if k == "commit" && (vk is .Number) { st.commit = f.value.as_i64()?.to_u64() }
+            else if k == "applied" && (vk is .Number) { st.applied = f.value.as_i64()?.to_u64() }
+            else if k == "snapshot_op" && (vk is .Number) { st.snapshot_op = f.value.as_i64()?.to_u64() }
+            else if k == "snapshots_taken" && (vk is .Number) { st.snapshots_taken = f.value.as_i64()?.to_u64() }
+            else if k == "snapshots_installed" && (vk is .Number) { st.snapshots_installed = f.value.as_i64()?.to_u64() }
+            else if k == "log_in_memory" && (vk is .Number) { st.log_in_memory = f.value.as_i64()?.to_u64() }
+            else if k == "par_repairs" && (vk is .Number) { st.par_repairs = f.value.as_i64()?.to_u64() }
+            else if k == "lease_reads" && (vk is .Number) { st.lease_reads = f.value.as_i64()?.to_u64() }
+            else if k == "swim_lhm" && (vk is .Number) { st.swim_lhm = f.value.as_i64()?.to_u64() }
+            else if k == "digest" && (vk is .Str) { st.digest = f.value.as_str()? }
+            else if k == "alive_peers" && (vk is .Array) {
+                let arr = f.value
+                let cnt = 0u64
+                while arr.next_elem()? is .Some(_) { cnt = cnt + 1u64 }
+                st.alive_peers = cnt
+            }
+        }
+        true
+    } catch {
+        e => {
+            st.notice = "health JSON err at byte ${e.at}"
+            false
+        }
+    }
+    if ok {
+        st.connected = true
+    }
+}
+
+priv fn poll_health(mut st: TopState, host: str, port: u16) needs { std.sys.Net } {
+    let addr = try { std.sys.SocketAddr.parse_ip(host, port)? } catch { std.Malformed { .. } => { st.connected = false; return } }
+    let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 300_000_000i64 }))? } catch {
+        std.sys.IoError { .. } => { st.connected = false; st.notice = "reconnecting..."; return }
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET /health HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
+    let sent = try { std.sys.Net.send(fd, std.bytes.of_str(req))?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { st.connected = false; return }
+    let rx = std.bytes.Bytes.with_capacity(1024u64)
+    while true {
+        let n = try { std.sys.Net.recv(fd, mut rx)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 || rx.len() > 16384u64 { break }
+    }
+    let view = rx.view_of()
+    let body_start: Option<u64> = if view.len() >= 4u64 {
+        for i in 0u64..(view.len() - 3u64) {
+            if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+                break .Some(i + 4u64)
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    match body_start {
+        .Some(off) => {
+            st.apply_health_json(std.text.from_utf8_lossy(view[off..view.len()]))
+            st.notice = "live (500ms refresh) — q quit, r refresh"
+        }
+        .None => { st.connected = false; st.notice = "bad response" }
+    }
+}
+
+priv fn draw_kpi(mut v: tui.View<TopMsg>, label: str, value: str, fg: ui.tokens.PackedColor) {
+    let th = v.theme()
+    v.col(tui.Box { width: .Fill }) { mut v =>
+        v.text(label, tui.TextOptions { foreground: th.quiet.foreground })
+        v.text(value, tui.TextOptions { foreground: fg, bold: true })
+    }
+}
+
+pub fn draw_bloodpact_dashboard(st: TopState, mut v: tui.View<TopMsg>) {
+    let th = v.theme()
+    v.col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        gap: 1u8,
+        padding: tui.Insets.xy(1u8, 0u8),
+    }) { mut v =>
+        v.row(tui.Box {
+            width: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            justify: .SpaceBetween,
+        }) { mut v =>
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text("bloodpact --top", tui.TextOptions { foreground: th.title.foreground, bold: true })
+                v.text_untrusted("v${st.version}", tui.TextOptions { foreground: th.quiet.foreground })
+                let role = if st.is_primary { "PRIMARY (node ${st.node_id})" } else { "BACKUP (node ${st.node_id}, primary=${st.primary})" }
+                v.text(role, tui.TextOptions { foreground: th.accent.foreground, bold: true })
+            }
+            v.row(tui.Box { gap: 2u8 }) { mut v =>
+                v.text_untrusted(st.target, tui.TextOptions { foreground: th.accent.foreground })
+                if st.connected {
+                    v.text("ONLINE", tui.TextOptions { foreground: th.ok.foreground, bold: true })
+                } else {
+                    v.text("OFFLINE", tui.TextOptions { foreground: th.danger.foreground, bold: true })
+                }
+            }
+        }
+
+        v.col(tui.Box {
+            width: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            gap: 1u8,
+        }) { mut v =>
+            v.row(tui.Box { width: .Fill, gap: 2u8 }) { mut v =>
+                draw_kpi(mut v, "VIEW", "${st.view}", th.accent.foreground)
+                draw_kpi(mut v, "STATUS", st.status, th.ok.foreground)
+                draw_kpi(mut v, "OP / COMMIT", "${st.op}/${st.commit}", th.text.foreground)
+                draw_kpi(mut v, "LEASE READS", "${st.lease_reads}", th.ok.foreground)
+                draw_kpi(mut v, "PAR REPAIRS", "${st.par_repairs}", th.accent.foreground)
+            }
+        }
+
+        v.col(tui.Box {
+            width: .Fill,
+            height: .Fill,
+            border: .Rounded,
+            padding: tui.Insets.xy(1u8, 0u8),
+            gap: 1u8,
+        }) { mut v =>
+            v.text("CONSENSUS, SNAPSHOTS & SWIM LIFEGUARD", tui.TextOptions { foreground: th.title.foreground, bold: true })
+            v.text("Shards: ${st.shards}   Alive SWIM Peers: ${st.alive_peers}   Lifeguard LHM: ${st.swim_lhm}", tui.TextOptions { foreground: th.text.foreground })
+            v.text("Compaction: snapshot_op=${st.snapshot_op}   taken=${st.snapshots_taken}   installed=${st.snapshots_installed}   in_mem_log=${st.log_in_memory}", tui.TextOptions { foreground: th.accent.foreground })
+            v.text_untrusted("BLAKE3 State Digest: ${st.digest}", tui.TextOptions { foreground: th.quiet.foreground })
+            v.text(st.notice, tui.TextOptions { foreground: th.quiet.foreground })
+        }
+    }
+}
+
+pub fn run_top_dashboard(host: str, port: u16) -> u8 needs {
+    std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
+} {
+    let run_cfg = tui.RunConfig {
+        alt_screen: true,
+        mouse: false,
+        kitty: true,
+        probes: true,
+        tick_ms: 500u64,
+        title: "bloodpact --top",
+    }
+    let host_term = tui.open_host(run_cfg)
+    if !host_term.is_tty() {
+        let _ = host_term.close()
+        std.sys.Stdio.eprintln("bloodpact --top: stdout/stdin is not an interactive terminal (TTY)")
+        return 1u8
+    }
+    defer { let _ = host_term.close() }
+
+    let wch = terminal.WakeChannel.open()
+    defer { wch.close() }
+    if !wch.is_open() {
+        std.sys.Stdio.eprintln("bloodpact --top: failed to open terminal wake channel")
+        return 1u8
+    }
+
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<TopMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, run_cfg)
+    rt.note_host_size(host_term.size())
+
+    let st = TopState.new("${host}:${port}")
+    poll_health(mut st, host, port)
+    let now_ns = std.sys.Clock.now()
+    let next_poll_ns = now_ns + TOP_POLL_NS
+
+    let _ = rt.render(now_ns) { mut v => draw_bloodpact_dashboard(st, mut v) }
+    let _ = rt.flush(mut host_term)
+
+    let scratch: [u8; 4096] = [0u8; 4096]
+    let events: Vec<terminal.Event> = []
+    let running = true
+
+    while running {
+        let deadline = rt.keys.wait_deadline(next_poll_ns)
+        let wait_until = if deadline < next_poll_ns { deadline } else { next_poll_ns }
+        let n = rt.poll_host(mut host_term, wch, wait_until, mut scratch)
+        let step_now = std.sys.Clock.now()
+        let need_redraw = false
+        let need_refresh = false
+
+        if n > 0i32 {
+            events.clear()
+            rt.step_host_bytes(scratch[0..n.to_u64()], host_term.last_read_was_report(), step_now, mut events)
+            for i in 0u64..events.len() {
+                match events[i] {
+                    .Resize { cols, rows, width: _, height: _, inband: _ } => {
+                        rt.resize(cols.to_u16(), rows.to_u16())
+                        need_redraw = true
+                    }
+                    .Key { code, mods, kind, key: _, us_key: _ } => {
+                        if kind == terminal.KEY_RELEASE { continue }
+                        let is_ctrl = (mods & terminal.MOD_CTRL) != 0u8
+                        if code == KEY_Q || code == KEY_UPPER_Q || code == terminal.KEY_ESCAPE || (is_ctrl && code == KEY_C) {
+                            running = false
+                            break
+                        } else if code == KEY_R {
+                            need_refresh = true
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        } else if n < 0i32 {
+            running = false
+        }
+
+        let after_now = std.sys.Clock.now()
+        if running && (need_refresh || after_now >= next_poll_ns) {
+            poll_health(mut st, host, port)
+            next_poll_ns = after_now + TOP_POLL_NS
+            need_redraw = true
+        }
+        if running && need_redraw {
+            rt.note_host_size(host_term.size())
+            let _ = rt.render(after_now) { mut v => draw_bloodpact_dashboard(st, mut v) }
+            let _ = rt.flush(mut host_term)
+        }
+    }
+    0u8
+}
+
+test "bloodpact --top parses /health JSON and renders cleanly via tui.TestApp" {
+    let st = TopState.new("127.0.0.1:8101")
+    st.apply_health_json("{\"ok\":true,\"version\":\"0.2.0\",\"node_id\":0,\"shards\":4,\"view\":2,\"status\":\"normal\",\"primary\":0,\"is_primary\":true,\"op\":512,\"commit\":512,\"applied\":512,\"snapshot_op\":500,\"snapshots_taken\":1,\"snapshots_installed\":0,\"log_in_memory\":12,\"par_repairs\":1,\"lease_reads\":900,\"swim_lhm\":0,\"alive_peers\":[0,1,2,3,4],\"digest\":\"abcdef0123456789\"}")
+    assert st.connected && st.is_primary && st.alive_peers == 5u64 && st.snapshot_op == 500u64
+    let app = tui.TestApp.new<TopMsg>(100u16, 22u16)
+    let _ = app.draw { mut v => draw_bloodpact_dashboard(st, mut v) }
+    assert app.contains("bloodpact --top")
+    assert app.contains("PRIMARY")
+    assert app.contains("512/512")
+    assert app.contains("snapshot_op=500")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).is_empty()
+}

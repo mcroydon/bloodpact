@@ -1,0 +1,21 @@
+namespace config;
+
+test "bloodpact config parses TOML, YAML, and JSON formats" {
+    assert detect_format("cluster.toml")? == .Toml
+    assert detect_format("cluster.yml")? == .Yaml
+    assert detect_format("cluster.json")? == .Json
+
+    let toml_s = "[node]\nid = 1\nhttp = \"127.0.0.1:8102\"\npeer = \"127.0.0.1:7102\"\ndata_dir = \"./n1\"\nshards = 4\nsync_wal = false\nsnapshot_threshold = 256\n\n[security]\ncluster_token = \"tok-secret\"\nenable_fault_injection = false\n\n[[peers]]\nid = 0\npeer = \"127.0.0.1:7101\"\nhttp = \"127.0.0.1:8101\"\n"
+    let c1 = parse_config(toml_s, .Toml)?
+    assert c1.node_id == 1u32 && c1.http_port == 8102u16 && c1.num_shards == 4u32
+    assert c1.cluster_token == "tok-secret" && !c1.enable_fault_injection && c1.snapshot_threshold == 256u64
+    assert c1.peers.len() == 1u64 && c1.peers[0].peer_port == 7101u16
+
+    let yaml_s = "node:\n  id: 2\n  http: \"127.0.0.1:8103\"\n  peer: \"127.0.0.1:7103\"\n  shards: 8\nsecurity:\n  cluster_token: \"ytok\"\npeers:\n  - id: 0\n    peer: \"127.0.0.1:7101\"\n    http: \"127.0.0.1:8101\"\n"
+    let c2 = parse_config(yaml_s, .Yaml)?
+    assert c2.node_id == 2u32 && c2.num_shards == 8u32 && c2.cluster_token == "ytok" && c2.peers.len() == 1u64
+
+    let json_s = "{\"node\":{\"id\":0,\"http\":\"127.0.0.1:8101\",\"peer\":\"127.0.0.1:7101\",\"shards\":2},\"peers\":[{\"id\":0,\"peer\":\"127.0.0.1:7101\",\"http\":\"127.0.0.1:8101\"}]}"
+    let c3 = parse_config(json_s, .Json)?
+    assert c3.http_port == 8101u16 && c3.num_shards == 2u32 && c3.peers.len() == 1u64
+}
