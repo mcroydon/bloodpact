@@ -10,6 +10,8 @@
 - [x] Live 5-node Jepsen chaos harness (`tools/jepsen_local.py`: SIGKILL, asymmetric partition + stale-leader read block, SIGSTOP/SIGCONT, live WAL bit-flip PAR repair, Multi-VSR) + official Clojure Jepsen/Knossos suite (`jepsen/`)
 
 ## v0.2.0 — Snapshotting, Compaction, TUI & Embeddable State-Machine API
+- [ ] **Performance sweep:** Benchmark VSR commit throughput/p99 latency, optimize batching/pipelining (`Prepare` batches, zero-copy framing), and profile Multi-VSR shard scaling
+- [ ] **Security review:** Full adversarial audit of wire framing, HTTP/peer parsers, DoS bounds (`MAX_LOG_ENTRIES`, connection/frame limits, slow-peer isolation), and VSR view-change spoofing resistance
 - [ ] Log compaction & periodic BLAKE3-verified snapshot installation (`InstallSnapshot` for lagging/rejoining replicas)
 - [ ] Pluggable `StateMachine` trait so `b4` (S3/R2 metadata), `bloodkey`, and `bloodmist` can embed `pkg/vsr`/`pkg/multivsr` with custom commands
 - [ ] Live cluster TUI (`bloodpact --top`) showing per-shard views, primary leases, SWIM LHM, and PAR repair counters
