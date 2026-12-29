@@ -44,6 +44,7 @@ pub struct Config {
     pub enable_fault_injection: bool
     pub snapshot_threshold: u64
     pub peers: Vec<PeerEndpoint>
+    pub peer_tls: Option<PeerTlsConfig> = .None
 }
 
 pub struct RunError {
@@ -178,13 +179,14 @@ priv fn send_nonblocking_full(raw_fd: i32, bytes: [u8]) -> bool needs { std.sys.
 
 priv fn send_peer_frame(
     mut peer_tx: Vec<PeerTx>,
+    mut mesh_tls: PeerMeshTls,
     peers: Vec<PeerEndpoint>,
     cluster_token: str,
     to_id: u32,
     tag: u8,
     payload: [u8],
     now_ms: u64,
-) needs { std.sys.Net } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
     let idx = to_id.to_u64()
     if idx >= peers.len() || idx >= peer_tx.len() { return }
     let tbytes = std.bytes.of_str(cluster_token)
@@ -208,12 +210,18 @@ priv fn send_peer_frame(
 
     let had_cached = peer_tx[idx].raw_fd >= 0i32
     if had_cached {
-        if send_nonblocking_full(peer_tx[idx].raw_fd, framed) {
+        let ok_cached = if mesh_tls.enabled {
+            peer_tx_seal_and_send(mut mesh_tls, idx, peer_tx[idx].raw_fd, framed)
+        } else {
+            send_nonblocking_full(peer_tx[idx].raw_fd, framed)
+        }
+        if ok_cached {
             return
         }
         // Stale socket (e.g. closed during partition): close and try one fresh reconnect immediately.
         let old = peer_tx[idx].raw_fd
         peer_tx[idx].raw_fd = -1i32
+        peer_tx_tls_reset(mut mesh_tls, idx)
         std.sys.Net.close_quiet(std.os.from_raw(old))
     }
 
@@ -222,6 +230,22 @@ priv fn send_peer_frame(
     }
     let addr = try { std.sys.SocketAddr.parse_ip(peers[idx].peer_host, peers[idx].peer_port)? } catch {
         std.Malformed { .. } => { peer_tx[idx].last_fail_ms = now_ms; return }
+    }
+    if mesh_tls.enabled {
+        let .Some(rfd) = peer_tx_connect_mtls(mut mesh_tls, idx, addr) else {
+            peer_tx[idx].last_fail_ms = now_ms
+            return
+        }
+        if peer_tx_seal_and_send(mut mesh_tls, idx, rfd, framed) {
+            peer_tx[idx].raw_fd = rfd
+            peer_tx[idx].last_fail_ms = 0u64
+        } else {
+            peer_tx[idx].raw_fd = -1i32
+            peer_tx[idx].last_fail_ms = now_ms
+            peer_tx_tls_reset(mut mesh_tls, idx)
+            std.sys.Net.close_quiet(std.os.from_raw(rfd))
+        }
+        return
     }
     let fd = try { std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 5_000_000i64 }))? } catch {
         std.sys.IoError { .. } => { peer_tx[idx].last_fail_ms = now_ms; return }
@@ -308,13 +332,14 @@ priv fn reopen_wal_fd(mut shard_wal_fds: Vec<i32>, data_dir: str, shard_id: u32)
 priv fn process_vsr_actions(
     actions: Vec<multivsr.ShardAction>,
     mut peer_tx: Vec<PeerTx>,
+    mut mesh_tls: PeerMeshTls,
     mut http_slots: Vec<ConnSlot>,
     mut pending: Vec<PendingHttp>,
     mut shard_wal_fds: Vec<i32>,
     mut poll: std.sys.Poller,
     config: Config,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     for i in 0u64..actions.len() {
         let sa = actions[i].clone()
         match sa.action {
@@ -346,7 +371,7 @@ priv fn process_vsr_actions(
             }
             .Send { to, msg } => {
                 let raw = vsr.encode_msg(msg)
-                send_peer_frame(mut peer_tx, config.peers, config.cluster_token, to, TAG_VSR, raw, now_ms)
+                send_peer_frame(mut peer_tx, mut mesh_tls, config.peers, config.cluster_token, to, TAG_VSR, raw, now_ms)
             }
             .ReplyClient { reply } => {
                 let matched_idx: Option<u64> = .None
@@ -499,7 +524,7 @@ priv fn build_health_json(config: Config, mvsr: multivsr.Node, sw: swim.Node) ->
 
 /// Runs a live `bloodpact` cluster node (HTTP/1.1 client API + framed TCP SWIM/VSR mesh + WAL).
 pub fn run(config: Config) -> u8 needs {
-    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
 } fails { RunError } {
     if !config.data_dir.is_empty() {
         try { wal.ensure_dir(config.data_dir)? } catch {
@@ -581,14 +606,22 @@ pub fn run(config: Config) -> u8 needs {
     let http_slots: Vec<ConnSlot> = Vec.with_capacity(MAX_HTTP_SLOTS)
     for _ in 0u64..MAX_HTTP_SLOTS { http_slots.push(ConnSlot.empty()) }
     let peer_in_slots: Vec<ConnSlot> = Vec.with_capacity(MAX_PEER_IN_SLOTS)
-    for _ in 0u64..MAX_PEER_IN_SLOTS { peer_in_slots.push(ConnSlot.empty()) }
+    let peer_in_wire_rx: Vec<std.bytes.Bytes> = Vec.with_capacity(MAX_PEER_IN_SLOTS)
+    for _ in 0u64..MAX_PEER_IN_SLOTS {
+        peer_in_slots.push(ConnSlot.empty())
+        peer_in_wire_rx.push(std.bytes.Bytes.new())
+    }
     let peer_tx: Vec<PeerTx> = Vec.with_capacity(config.peers.len())
     for _ in 0u64..config.peers.len() { peer_tx.push(PeerTx { raw_fd: -1i32, last_fail_ms: 0u64 }) }
+    let mesh_tls = peer_mesh_tls_init(config.peer_tls, config.peers.len(), MAX_PEER_IN_SLOTS)?
+    defer { peer_mesh_tls_close(move mesh_tls) }
+    let otel_rt = otel_from_env(config.node_id)
     let pending: Vec<PendingHttp> = []
     let next_local_cid = 1_000_000u64 + (config.node_id.to_u64() * 100_000u64)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
 
-    std.sys.Stdio.eprintln("bloodpact v${wire.BLOODPACT_VERSION} node=${config.node_id} shards=${num_shards} http=${config.http_host}:${config.http_port} peer=${config.peer_host}:${config.peer_port}")
+    let mtls_lbl = if mesh_tls.enabled { " peer_mtls=1.3" } else { "" }
+    std.sys.Stdio.eprintln("bloodpact v${wire.BLOODPACT_VERSION} node=${config.node_id} shards=${num_shards} http=${config.http_host}:${config.http_port} peer=${config.peer_host}:${config.peer_port}${mtls_lbl}")
 
     while true {
         events.clear()
@@ -633,9 +666,13 @@ pub fn run(config: Config) -> u8 needs {
                     let rfd = std.os.into_raw(move pfd)
                     let placed = for si in 0u64..MAX_PEER_IN_SLOTS {
                         if !peer_in_slots[si].alive {
+                            if mesh_tls.enabled && !peer_in_tls_accept(mut mesh_tls, si) {
+                                break false
+                            }
                             peer_in_slots[si].alive = true
                             peer_in_slots[si].raw_fd = rfd
                             peer_in_slots[si].rx.clear()
+                            peer_in_wire_rx[si].clear()
                             let _ = try { std.sys.Poll.register(mut poll, rfd, std.sys.Token { raw: TOKEN_PEER_BASE + si }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
                             break true
                         }
@@ -652,20 +689,41 @@ pub fn run(config: Config) -> u8 needs {
                 if peer_in_slots[si].alive {
                     let cf = std.os.from_raw(peer_in_slots[si].raw_fd)
                     let closed = false
-                    while true {
-                        let n = try { std.sys.Net.recv(cf, mut peer_in_slots[si].rx)? } catch {
-                            std.sys.IoError { kind, .. } => {
-                                if kind != .WouldBlock { closed = true }
-                                break
+                    if mesh_tls.enabled {
+                        while true {
+                            let n = try { std.sys.Net.recv(cf, mut peer_in_wire_rx[si])? } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    if kind != .WouldBlock { closed = true }
+                                    break
+                                }
                             }
+                            if n == 0u64 { closed = true; break }
+                            if peer_in_wire_rx[si].len() > MAX_PEER_RX_BYTES { closed = true; break }
                         }
-                        if n == 0u64 { closed = true; break }
-                        if peer_in_slots[si].rx.len() > MAX_PEER_RX_BYTES { closed = true; break }
+                    } else {
+                        while true {
+                            let n = try { std.sys.Net.recv(cf, mut peer_in_slots[si].rx)? } catch {
+                                std.sys.IoError { kind, .. } => {
+                                    if kind != .WouldBlock { closed = true }
+                                    break
+                                }
+                            }
+                            if n == 0u64 { closed = true; break }
+                            if peer_in_slots[si].rx.len() > MAX_PEER_RX_BYTES { closed = true; break }
+                        }
                     }
                     let _ = std.os.into_raw(move cf)
 
+                    let frames_ready = true
+                    if mesh_tls.enabled && !closed {
+                        let now_wall_s = std.sys.Clock.wall().ns / 1_000_000_000i64
+                        let (keep_mtls, authed) = peer_in_process_mtls(mut mesh_tls, si, peer_in_slots[si].raw_fd, mut peer_in_wire_rx[si], mut peer_in_slots[si].rx, now_wall_s)
+                        if !keep_mtls { closed = true }
+                        frames_ready = authed
+                    }
+
                     // Drain all complete BPCT frames from peer_in_slots[si].rx.
-                    while true {
+                    while frames_ready && !closed {
                         let view = peer_in_slots[si].rx.view_of()
                         let maybe_frame: Option<wire.DecodedFrame> = try { wire.try_decode_frame(view)? } catch {
                             wire.Error.BadMagic => { closed = true; .None }
@@ -719,7 +777,7 @@ pub fn run(config: Config) -> u8 needs {
                                                 let sout = sw.on_message(sm, now_ms)
                                                 for oi in 0u64..sout.len() {
                                                     let enc = swim.encode_msg(sout[oi].msg.clone())
-                                                    send_peer_frame(mut peer_tx, config.peers, config.cluster_token, sout[oi].to, TAG_SWIM, enc, now_ms)
+                                                    send_peer_frame(mut peer_tx, mut mesh_tls, config.peers, config.cluster_token, sout[oi].to, TAG_SWIM, enc, now_ms)
                                                 }
                                             }
                                             .None => {}
@@ -736,7 +794,7 @@ pub fn run(config: Config) -> u8 needs {
                                         match vm_opt {
                                             .Some(vm) => {
                                                 let acts = mvsr.on_message(vm, now_ms)
-                                                process_vsr_actions(acts, mut peer_tx, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+                                                process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
                                             }
                                             .None => {}
                                         }
@@ -746,6 +804,10 @@ pub fn run(config: Config) -> u8 needs {
                         }
                     }
                     if closed {
+                        if mesh_tls.enabled {
+                            peer_in_tls_reset(mut mesh_tls, si)
+                            peer_in_wire_rx[si].clear()
+                        }
                         close_conn_slot(mut peer_in_slots, mut poll, si)
                     }
                 }
@@ -873,7 +935,7 @@ pub fn run(config: Config) -> u8 needs {
                                 for ai in 0u64..raw_acts.len() {
                                     sacts.push(multivsr.ShardAction { shard_id: sid, action: raw_acts[ai].clone() })
                                 }
-                                process_vsr_actions(sacts, mut peer_tx, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+                                process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
                             }
                             let sent = send_http_json(http_slots[si].raw_fd, "200 OK", "{\"ok\":true,\"corrupted_op\":${cop}}\n", keep_alive)
                             if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
@@ -938,12 +1000,13 @@ pub fn run(config: Config) -> u8 needs {
                                         started_ms: now_ms,
                                         keep_alive,
                                     })
+                                    otel_record_vsr_op(mut otel_rt, method, path, parse_header_str(head_str, "traceparent") ?? "", now_ms)
                                     let acts = mvsr.on_client_request(vsr.ClientRequest {
                                         client_id: cid,
                                         request_num: rnum,
                                         cmd: c,
                                     }, now_ms)
-                                    process_vsr_actions(acts, mut peer_tx, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+                                    process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
                                     // If request completed synchronously (e.g. lease GET / 1-node), keep draining!
                                     if !http_slots[si].alive { break }
                                 }
@@ -970,10 +1033,11 @@ pub fn run(config: Config) -> u8 needs {
         let sw_out = sw.tick(now_ms)
         for oi in 0u64..sw_out.len() {
             let enc = swim.encode_msg(sw_out[oi].msg.clone())
-            send_peer_frame(mut peer_tx, config.peers, config.cluster_token, sw_out[oi].to, TAG_SWIM, enc, now_ms)
+            send_peer_frame(mut peer_tx, mut mesh_tls, config.peers, config.cluster_token, sw_out[oi].to, TAG_SWIM, enc, now_ms)
         }
         let vsr_acts = mvsr.tick(now_ms)
-        process_vsr_actions(vsr_acts, mut peer_tx, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+        process_vsr_actions(vsr_acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+        otel_flush(mut otel_rt, now_ms, false)
 
         // 2b. Automatic periodic log compaction when uncompacted applied ops reach `snapshot_threshold`.
         if config.snapshot_threshold > 0u64 {

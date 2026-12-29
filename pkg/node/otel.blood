@@ -1,0 +1,126 @@
+/// Pure-Blood OpenTelemetry W3C `traceparent` + OTLP/HTTP JSON exporter for `bloodpact` (`pkg/otel`).
+namespace node;
+
+priv struct OtelRuntime {
+    enabled: bool
+    host: str
+    port: u16
+    path: str
+    resource: otel.Resource
+    tracer: otel.Tracer
+    batch: otel.BatchProcessor
+}
+
+priv fn parse_otlp_endpoint(raw: str) -> Option<(str, u16, str)> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let rest = if s.starts_with("http://") {
+        let b = std.bytes.of_str(s)
+        std.text.from_utf8_lossy(b[7u64..b.len()])
+    } else if s.starts_with("https://") {
+        let b = std.bytes.of_str(s)
+        std.text.from_utf8_lossy(b[8u64..b.len()])
+    } else {
+        s.clone()
+    }
+    let rb = std.bytes.of_str(rest)
+    let slash: u64 = rb.len()
+    for i in 0u64..rb.len() { if rb[i] == '/' { slash = i; break } }
+    let hp = std.text.from_utf8_lossy(rb[0u64..slash])
+    let path_raw = if slash < rb.len() { std.text.from_utf8_lossy(rb[slash..rb.len()]) } else { "/v1/traces" }
+    let path = if path_raw.is_empty() || path_raw == "/" { "/v1/traces" } else { path_raw }
+    let hpb = std.bytes.of_str(hp)
+    let colon: u64 = hpb.len()
+    for i in 0u64..hpb.len() { if hpb[i] == ':' { colon = i; break } }
+    let host_raw = std.text.from_utf8_lossy(hpb[0u64..colon])
+    if host_raw.is_empty() { return .None }
+    let host = if host_raw == "localhost" { "127.0.0.1" } else { host_raw }
+    let port: u16 = if colon + 1u64 < hpb.len() {
+        let ps = std.text.from_utf8_lossy(hpb[(colon + 1u64)..hpb.len()])
+        let pv = try { std.num.parse_u64(ps)? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+        if pv == 0u64 || pv > 65535u64 { return .None }
+        pv.to_u16()
+    } else {
+        4318u16
+    }
+    .Some((host, port, path))
+}
+
+priv fn otel_from_env(node_id: u32) -> OtelRuntime needs { std.sys.Env, std.sys.Random } {
+    let ep_raw = match std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT") { .Some(v) => v, .None => "" }
+    let .Some((host, port, path)) = parse_otlp_endpoint(ep_raw) else {
+        let res = otel.Resource.with_service_name("bloodpact")
+        let tr = otel.Tracer.seeded(otel.TracerConfig { sampler: otel.Sampler.always_off() }, 1u64)
+        let bp = otel.BatchProcessor.new(res.clone())
+        return OtelRuntime { enabled: false, host: "", port: 4318u16, path: "/v1/traces", resource: move res, tracer: move tr, batch: move bp }
+    }
+    let svc = match std.sys.Env.var("OTEL_SERVICE_NAME") {
+        .Some(v) if !v.trim().is_empty() => v.trim()
+        _ => "bloodpact"
+    }
+    let attrs: Vec<otel.Attribute> = [
+        otel.Attribute.str("service.name", svc),
+        otel.Attribute.str("service.version", wire.BLOODPACT_VERSION),
+        otel.Attribute.int("bloodpact.node_id", node_id.to_i64()),
+    ]
+    let res = otel.Resource.new(move attrs)
+    let tcfg = otel.TracerConfig {
+        scope: otel.Scope { name: "bloodpact", version: wire.BLOODPACT_VERSION },
+        sampler: otel.Sampler.parent_based(otel.SampleRule.always_on()),
+    }
+    let tr = try { otel.Tracer.new(tcfg)? } catch {
+        std.os.Errno { .. } => otel.Tracer.seeded(
+            otel.TracerConfig { scope: otel.Scope { name: "bloodpact", version: wire.BLOODPACT_VERSION }, sampler: otel.Sampler.parent_based(otel.SampleRule.always_on()) },
+            0xB100_D9ACu64,
+        )
+    }
+    let bcfg = otel.BatchConfig { max_queue_size: 2048u64, max_export_batch_size: 64u64, scheduled_delay_ms: 1000u64, export_timeout_ms: 2000u64 }
+    let bp = otel.BatchProcessor.new(res.clone(), bcfg)
+    OtelRuntime { enabled: true, host: move host, port, path: move path, resource: move res, tracer: move tr, batch: move bp }
+}
+
+priv fn otlp_post_json(host: str, port: u16, path: str, payload: str) -> bool needs { std.sys.Net } {
+    let addr_res: Result<std.sys.SocketAddr, std.Malformed> = try { .Ok(std.sys.SocketAddr.parse_ip(host, port)?) } catch { e => .Err(e) }
+    let .Ok(addr) = addr_res else { return false }
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 500_000_000i64 }))?)
+    } catch { e => .Err(e) }
+    let .Ok(fd) = move fd_res else { return false }
+    let body = std.bytes.of_str(payload)
+    let req = "POST ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${payload}"
+    let ok = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req))?
+        let resp = std.bytes.Bytes.with_capacity(256u64)
+        let _ = std.sys.Net.recv_upto(fd, mut resp, 256u64)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+priv fn otel_flush(mut rt: OtelRuntime, now_ms: u64, force: bool) needs { std.sys.Net } {
+    if !rt.enabled || rt.batch.is_empty() { return }
+    if !force && rt.batch.len() < 16u64 && !rt.batch.should_flush(now_ms) { return }
+    let spans = if force { rt.batch.drain_all() } else { rt.batch.take_batch(now_ms) }
+    if spans.is_empty() { return }
+    let n = spans.len()
+    let json = otel.encode_spans_json(rt.resource, spans)
+    if otlp_post_json(rt.host, rt.port, rt.path, json) {
+        rt.batch.record_export_ok(n, 0u64)
+    } else {
+        rt.batch.record_export_error(n)
+    }
+}
+
+priv fn otel_record_vsr_op(mut rt: OtelRuntime, op: str, path: str, traceparent: str, now_ms: u64) needs { std.sys.Clock, std.sys.Net } {
+    if !rt.enabled { return }
+    let parent = otel.extract_trace_context_from_str(traceparent, "")
+    let sp = rt.tracer.start_now("VSR ${op}", .Server, parent)
+    sp.set_str("rpc.system", "bloodpact-vsr")
+    sp.set_str("http.request.method", op)
+    sp.set_str("url.path", path)
+    if sp.finish_now() is .Some(sd) {
+        let _ = rt.batch.on_end(move sd)
+    }
+    otel_flush(mut rt, now_ms, false)
+}

@@ -66,6 +66,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("  bloodpact node [--config cluster.{toml,yml,json}] --id <N> --http <h:p> --peer <h:p>")
     out_ln("                 [--peers 0=h:p,...] [--http-peers 0=h:p,...] [--data <dir>] [--shards <S>]")
     out_ln("                 [--cluster-token <tok>] [--snapshot-threshold <N>] [--enable-fault-injection] [--no-sync]")
+    out_ln("                 [--peer-ca <pem> --peer-cert <pem> --peer-key <pem> [--peer-sni <host>]]")
     out_ln("  bloodpact --top [--target 127.0.0.1:8101]")
     out_ln("  bloodpact --version")
 }
@@ -160,6 +161,10 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
 
     let peers_arg = ""
     let http_peers_arg = ""
+    let peer_ca = ""
+    let peer_cert = ""
+    let peer_key = ""
+    let peer_sni = "localhost"
 
     let i = 1u64
     while i < args.len() {
@@ -205,6 +210,18 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         } else if a == "--enable-fault-injection" {
             enable_fault_injection = true
             i = i + 1u64
+        } else if a == "--peer-ca" && i + 1u64 < args.len() {
+            peer_ca = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--peer-cert" && i + 1u64 < args.len() {
+            peer_cert = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--peer-key" && i + 1u64 < args.len() {
+            peer_key = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--peer-sni" && i + 1u64 < args.len() {
+            peer_sni = args[i + 1u64].clone()
+            i = i + 2u64
         } else if a == "--no-sync" {
             sync_wal = false
             i = i + 1u64
@@ -215,6 +232,16 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
 
     if !peers_arg.is_empty() {
         peers = parse_peers_list(peers_arg, http_peers_arg)
+    }
+
+    let peer_tls: Option<node.PeerTlsConfig> = if !peer_ca.is_empty() || !peer_cert.is_empty() || !peer_key.is_empty() {
+        if peer_ca.is_empty() || peer_cert.is_empty() || peer_key.is_empty() {
+            std.sys.Stdio.eprintln("bloodpact: --peer-ca, --peer-cert, and --peer-key must all be provided")
+            return 2u8
+        }
+        .Some(node.PeerTlsConfig { ca_cert: peer_ca, cert_file: peer_cert, key_file: peer_key, server_name: peer_sni })
+    } else {
+        .None
     }
 
     let cfg = node.Config {
@@ -230,6 +257,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         enable_fault_injection,
         snapshot_threshold,
         peers,
+        peer_tls,
     }
     try { node.run(cfg)? } catch {
         node.RunError { detail } => {

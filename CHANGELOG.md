@@ -2,6 +2,13 @@
 
 All notable changes to `bloodpact` are documented in this file.
 
+## [0.3.0] — 2026-12-29
+
+### Added
+- **Pure-Blood Peer mTLS 1.3 (`pkg/node/peer_mtls.blood`):** Full TLS 1.3 (`pkg/tls`) + in-tunnel `MTLS1`/`AUTH1` CA-verified X.509 client-certificate challenge-response authentication across the SWIM/VSR peer mesh (`--peer-ca`, `--peer-cert`, `--peer-key`, `--peer-sni`), with zero FFI and `0 unsafe`. Untrusted or rogue peer certificates are rejected before any VSR/SWIM frames are processed.
+- **End-to-End OpenTelemetry Tracing (`pkg/node/otel.blood`):** Pure-Blood `pkg/otel` W3C `traceparent` extraction and OTLP/HTTP JSON span export (`OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME`) on `/v1/kv/*` and `/v1/cas/*` consensus operations.
+- **Live 3-Node Peer mTLS + OTEL Probe (`tools/mtls_otel_probe.py`):** Wired into `.github/workflows/ci.yml`, verifying 3-node mTLS leader election, VSR quorum PUT/GET/CAS, untrusted rogue peer rejection, and OTLP/HTTP JSON trace delivery (`5/5` probes passing, `23/23` unit/DST tests, `0` lint findings).
+
 ## [0.2.0] — 2026-12-28
 
 ### Added

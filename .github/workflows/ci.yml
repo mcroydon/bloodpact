@@ -52,3 +52,6 @@ jobs:
 
       - name: Run live 5-node Jepsen chaos, linearizability & PAR WAL bit-flip suite
         run: python3 tools/jepsen_local.py
+
+      - name: Run live 3-node Peer mTLS 1.3 + OpenTelemetry OTLP/HTTP probe
+        run: python3 tools/mtls_otel_probe.py ./target/bloodpact

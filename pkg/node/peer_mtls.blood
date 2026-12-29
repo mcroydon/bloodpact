@@ -1,0 +1,582 @@
+/// Pure-Blood Peer Mutual TLS 1.3 (`pkg/tls`, zero FFI, `0 unsafe`) for `bloodpact` VSR/SWIM mesh.
+namespace node;
+
+pub struct PeerTlsConfig {
+    pub ca_cert: str
+    pub cert_file: str
+    pub key_file: str
+    pub server_name: str = "localhost"
+}
+
+priv linear enum PeerTxTls {
+    Plain
+    Active { session: tls.Session }
+}
+
+priv linear enum PeerInTls {
+    Plain
+    Handshaking { hs: tls.ServerHandshake }
+    AwaitingAuth { session: tls.Session, nonce_hex: str }
+    Active { session: tls.Session }
+}
+
+priv linear struct PeerMeshTls {
+    enabled: bool
+    server_name: str
+    ca_pem: Vec<u8>
+    srv: Option<tls.TlsServer>
+    client_id: Option<tls.ServerIdentity>
+    tx_slots: Vec<PeerTxTls>
+    in_slots: Vec<PeerInTls>
+}
+
+priv fn zeroize_vec(mut v: Vec<u8>) {
+    for i in 0u64..v.len() { v[i] = 0u8 }
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let hex = std.bytes.of_str("0123456789abcdef")
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        out.push_byte(hex[(b >> 4u64) & 15u64])
+        out.push_byte(hex[b & 15u64])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rand_seed32() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => return .None }
+    if raw.len() != 32u64 { return .None }
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { s[i] = raw[i] }
+    .Some(s)
+}
+
+priv fn span_bytes(src: [u8], sp: std.bytes.Span) -> [u8] {
+    let off = sp.off.to_u64()
+    let len = sp.len.to_u64()
+    if off <= src.len() && len <= src.len() - off { src[off..(off + len)] } else { src[0u64..0u64] }
+}
+
+priv fn bytes_slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn sig_alg_for_pub(k: tls.PublicKey) -> tls.SigAlg {
+    match k {
+        .Ed25519 { .. } => tls.SigAlg.Ed25519
+        .P256 { .. } => tls.SigAlg.Ecdsa { hash: .Sha256 }
+        .P384 { .. } => tls.SigAlg.Ecdsa { hash: .Sha384 }
+        .Rsa { .. } => tls.SigAlg.RsaPss { hash: .Sha256 }
+    }
+}
+
+/// Verifies a peer's X.509 leaf DER certificate against the cluster CA and its signature over `challenge_msg`.
+pub fn verify_peer_proof(ca_pem: [u8], leaf_der: [u8], challenge_msg: [u8], sig: [u8], now_s: i64) -> bool {
+    let ca_res: Result<Vec<Vec<u8>>, tls.ServerConfigError> = try { .Ok(tls.cfg_chain_pem(ca_pem)?) } catch { e => .Err(e) }
+    let .Ok(ca_chain) = ca_res else { return false }
+    if ca_chain.is_empty() { return false }
+    let leaf_res: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse(leaf_der)?) } catch { e => .Err(e) }
+    let .Ok(leaf) = leaf_res else { return false }
+    if now_s < leaf.not_before || now_s > leaf.not_after { return false }
+
+    let ca_trusted = for ci in 0u64..ca_chain.len() {
+        let ca_der = ca_chain[ci].view_of()
+        let parsed: Result<tls.Cert, tls.CertRejected> = try { .Ok(tls.Cert.parse_anchor(ca_der)?) } catch { e => .Err(e) }
+        let .Ok(ca) = parsed else { continue }
+        if !ca.ca { continue }
+        if !bytes_slice_eq(span_bytes(leaf_der, leaf.issuer), span_bytes(ca_der, ca.subject)) { continue }
+        let ok_chain = try {
+            tls.verify_signature(leaf.sig_alg, ca.key, ca_der, span_bytes(leaf_der, leaf.tbs), span_bytes(leaf_der, leaf.signature))?
+            true
+        } catch { tls.BadSignature { .. } => false }
+        if ok_chain { break true }
+    } else {
+        false
+    }
+    if !ca_trusted { return false }
+
+    let proof_alg = sig_alg_for_pub(leaf.key)
+    try {
+        tls.verify_signature(proof_alg, leaf.key, leaf_der, challenge_msg, sig)?
+        true
+    } catch { tls.BadSignature { .. } => false }
+}
+
+priv fn peer_mesh_tls_init(pt_opt: Option<PeerTlsConfig>, n_tx: u64, n_in: u64) -> PeerMeshTls needs { std.sys.Fs } fails { RunError } {
+    let tx_slots = Vec.new_linear<PeerTxTls>()
+    tx_slots.reserve(n_tx)
+    for _ in 0u64..n_tx { tx_slots.push_linear(PeerTxTls.Plain) }
+    let in_slots = Vec.new_linear<PeerInTls>()
+    in_slots.reserve(n_in)
+    for _ in 0u64..n_in { in_slots.push_linear(PeerInTls.Plain) }
+
+    let .Some(pt) = pt_opt else {
+        return PeerMeshTls {
+            enabled: false, server_name: "localhost", ca_pem: [], srv: .None, client_id: .None,
+            tx_slots: move tx_slots, in_slots: move in_slots,
+        }
+    }
+
+    let ca_pem = try { std.sys.Fs.read(pt.ca_cert)? } catch { std.sys.IoError { .. } => {
+        Vec.drain_with(move tx_slots) { move t => match move t { .Plain => {}, .Active { session } => session.abort() } }
+        Vec.drain_with(move in_slots) { move s => match move s { .Plain => {}, .Handshaking { hs } => { let _ = hs.abort() }, .AwaitingAuth { session, .. } => session.abort(), .Active { session } => session.abort() } }
+        fail RunError { detail: "cannot read --peer-ca '${pt.ca_cert}'" }
+    }}
+    let cert_pem = try { std.sys.Fs.read(pt.cert_file)? } catch { std.sys.IoError { .. } => {
+        Vec.drain_with(move tx_slots) { move t => match move t { .Plain => {}, .Active { session } => session.abort() } }
+        Vec.drain_with(move in_slots) { move s => match move s { .Plain => {}, .Handshaking { hs } => { let _ = hs.abort() }, .AwaitingAuth { session, .. } => session.abort(), .Active { session } => session.abort() } }
+        fail RunError { detail: "cannot read --peer-cert '${pt.cert_file}'" }
+    }}
+    let key_pem = try { std.sys.Fs.read(pt.key_file)? } catch { std.sys.IoError { .. } => {
+        Vec.drain_with(move tx_slots) { move t => match move t { .Plain => {}, .Active { session } => session.abort() } }
+        Vec.drain_with(move in_slots) { move s => match move s { .Plain => {}, .Handshaking { hs } => { let _ = hs.abort() }, .AwaitingAuth { session, .. } => session.abort(), .Active { session } => session.abort() } }
+        fail RunError { detail: "cannot read --peer-key '${pt.key_file}'" }
+    }}
+
+    let srv_id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
+        .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, ["localhost"])?)
+    } catch { e => .Err(e) }
+    let cli_id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
+        .Ok(tls.ServerIdentity.from_pem(cert_pem, key_pem, [])?)
+    } catch { e => .Err(e) }
+    zeroize_vec(mut key_pem)
+
+    let srv_id = match move srv_id_res {
+        .Ok(id) => move id
+        .Err(_) => {
+            if move cli_id_res is .Ok(cid) { cid.wipe() }
+            Vec.drain_with(move tx_slots) { move t => match move t { .Plain => {}, .Active { session } => session.abort() } }
+            Vec.drain_with(move in_slots) { move s => match move s { .Plain => {}, .Handshaking { hs } => { let _ = hs.abort() }, .AwaitingAuth { session, .. } => session.abort(), .Active { session } => session.abort() } }
+            fail RunError { detail: "invalid peer TLS server cert/key" }
+        }
+    }
+    let cli_id = match move cli_id_res {
+        .Ok(id) => move id
+        .Err(_) => {
+            srv_id.wipe()
+            Vec.drain_with(move tx_slots) { move t => match move t { .Plain => {}, .Active { session } => session.abort() } }
+            Vec.drain_with(move in_slots) { move s => match move s { .Plain => {}, .Handshaking { hs } => { let _ = hs.abort() }, .AwaitingAuth { session, .. } => session.abort(), .Active { session } => session.abort() } }
+            fail RunError { detail: "invalid peer TLS client cert/key" }
+        }
+    }
+
+    let idents = Vec.new_linear<tls.ServerIdentity>()
+    idents.push_linear(move srv_id)
+    let scfg = tls.ServerConfig {
+        identities: move idents,
+        fallback: .Some(0u64),
+        alpn: ["bloodpact-mtls/1"],
+        suites: [],
+    }
+    let srv_res: Result<tls.TlsServer, tls.ServerConfigError> = try { .Ok(tls.TlsServer.from_config(move scfg)?) } catch { e => .Err(e) }
+    let srv = match move srv_res {
+        .Ok(ts) => move ts
+        .Err(_) => {
+            cli_id.wipe()
+            Vec.drain_with(move tx_slots) { move t => match move t { .Plain => {}, .Active { session } => session.abort() } }
+            Vec.drain_with(move in_slots) { move s => match move s { .Plain => {}, .Handshaking { hs } => { let _ = hs.abort() }, .AwaitingAuth { session, .. } => session.abort(), .Active { session } => session.abort() } }
+            fail RunError { detail: "peer TLS server init failed" }
+        }
+    }
+
+    PeerMeshTls {
+        enabled: true,
+        server_name: pt.server_name.clone(),
+        ca_pem,
+        srv: .Some(move srv),
+        client_id: .Some(move cli_id),
+        tx_slots: move tx_slots,
+        in_slots: move in_slots,
+    }
+}
+
+priv fn peer_mesh_tls_close(move rt: PeerMeshTls) {
+    let PeerMeshTls { srv, client_id, tx_slots, in_slots, .. } = move rt
+    Vec.drain_with(move tx_slots) { move t =>
+        match move t {
+            .Plain => {}
+            .Active { session } => session.abort()
+        }
+    }
+    Vec.drain_with(move in_slots) { move s =>
+        match move s {
+            .Plain => {}
+            .Handshaking { hs } => { let _ = hs.abort() }
+            .AwaitingAuth { session, .. } => session.abort()
+            .Active { session } => session.abort()
+        }
+    }
+    if move client_id is .Some(cid) { cid.wipe() }
+    if move srv is .Some(ts) { tls.TlsServer.close(move ts) }
+}
+
+priv fn peer_tx_tls_reset(mut rt: PeerMeshTls, idx: u64) {
+    if idx >= rt.tx_slots.len() { return }
+    let old = std.mem.replace(mut rt.tx_slots[idx], PeerTxTls.Plain)
+    match move old {
+        .Plain => {}
+        .Active { session } => session.abort()
+    }
+}
+
+priv fn peer_in_tls_reset(mut rt: PeerMeshTls, idx: u64) {
+    if idx >= rt.in_slots.len() { return }
+    let old = std.mem.replace(mut rt.in_slots[idx], PeerInTls.Plain)
+    match move old {
+        .Plain => {}
+        .Handshaking { hs } => { let _ = hs.abort() }
+        .AwaitingAuth { session, .. } => session.abort()
+        .Active { session } => session.abort()
+    }
+}
+
+priv fn peer_in_tls_accept(mut rt: PeerMeshTls, idx: u64) -> bool needs { std.sys.Random } {
+    if !rt.enabled || idx >= rt.in_slots.len() { return true }
+    let .Some(seed) = rand_seed32() else { return false }
+    let hs_opt: Option<tls.ServerHandshake> = match rt.srv {
+        .Some(ts) => .Some(ts.handshake(seed))
+        .None => .None
+    }
+    match move hs_opt {
+        .Some(hs) => {
+            peer_in_tls_reset(mut rt, idx)
+            let prev = std.mem.replace(mut rt.in_slots[idx], PeerInTls.Handshaking { hs: move hs })
+            match move prev {
+                .Plain => {}
+                .Handshaking { hs: h2 } => { let _ = h2.abort() }
+                .AwaitingAuth { session, .. } => session.abort()
+                .Active { session } => session.abort()
+            }
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn find_lf(buf: [u8]) -> Option<u64> {
+    for i in 0u64..buf.len() {
+        if buf[i] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tls_seal_chunks(mut sess: tls.Session, plain: [u8], mut wire_out: std.bytes.Bytes) -> bool {
+    let cur = 0u64
+    while cur < plain.len() {
+        let rem = plain.len() - cur
+        let n = if rem > 16_384u64 { 16_384u64 } else { rem }
+        wire_out.reserve(tls.sealed_len(n))
+        match sess.seal(plain[cur..(cur + n)], mut wire_out) {
+            .Ok(_) => cur = cur + n
+            .Err(_) => return false
+        }
+    }
+    true
+}
+
+priv fn tls_recv_plain_blocking(fd: std.os.Fd, mut sess: tls.Session, mut wire_rx: std.bytes.Bytes, mut plain_dst: std.bytes.Bytes) -> (bool, bool) needs { std.sys.Net } {
+    let wire_tx = std.bytes.Bytes.new()
+    while true {
+        let open_res: Result<tls.Opened, tls.Error> = try {
+            .Ok(sess.open(mut wire_rx, mut plain_dst, mut wire_tx)?)
+        } catch { e => .Err(e) }
+        if !wire_tx.is_empty() {
+            let _ = try { std.sys.Net.send(fd, wire_tx.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            wire_tx.clear()
+        }
+        match open_res {
+            .Ok(.Data) => return (true, false)
+            .Ok(.Handled) => {}
+            .Ok(.PeerClosed) => return (true, true)
+            .Ok(.NeedMore) => {
+                let n = try { std.sys.Net.recv(fd, mut wire_rx)? } catch { std.sys.IoError { .. } => return (false, false) }
+                if n == 0u64 { return (true, true) }
+            }
+            .Err(_) => return (false, false)
+        }
+    }
+    (false, false)
+}
+
+/// Dials a peer and completes TLS 1.3 client handshake + `MTLS1`/`AUTH1` mutual X.509 proof.
+priv fn peer_tx_connect_mtls(
+    mut rt: PeerMeshTls,
+    idx: u64,
+    addr: std.sys.SocketAddr,
+) -> Option<i32> needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
+    let roots_res: Result<tls.TrustStore, tls.Error> = try { .Ok(tls.TrustStore.from_pem(rt.ca_pem)?) } catch { e => .Err(e) }
+    let .Ok(roots) = move roots_res else { return .None }
+    let .Some(seed) = rand_seed32() else { return .None }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 }))?
+    } catch { std.sys.IoError { .. } => return .None }
+
+    let now_ts = std.sys.Clock.wall()
+    let ccfg = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: rt.server_name.clone() },
+        roots: move roots,
+        alpn: ["bloodpact-mtls/1"],
+    }
+    let wire_rx = std.bytes.Bytes.new()
+    let wire_tx = std.bytes.Bytes.new()
+    let sess_opt: Option<tls.Session> = loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move ccfg, seed, now_ts)) {
+        let step_res: Result<tls.Progress, tls.Error> = try { .Ok(hs.step(mut wire_rx, mut wire_tx)?) } catch { e => .Err(e) }
+        if !wire_tx.is_empty() {
+            let sent = try { std.sys.Net.send(fd, wire_tx.view_of())?; true } catch { std.sys.IoError { .. } => false }
+            wire_tx.clear()
+            if !sent {
+                match move step_res {
+                    .Ok(.NeedMore { hs: w }) => { let _ = w.abort() }
+                    .Ok(.Established { session, .. }) => session.abort()
+                    .Err(_) => {}
+                }
+                break .None
+            }
+        }
+        match move step_res {
+            .Ok(.Established { session, .. }) => break .Some(move session)
+            .Ok(.NeedMore { hs: w }) => {
+                let n = try { std.sys.Net.recv(fd, mut wire_rx)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { let _ = w.abort(); break .None }
+                continue(move w)
+            }
+            .Err(_) => break .None
+        }
+    }
+    let .Some(sess) = move sess_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    // Complete in-tunnel `MTLS1` challenge -> `AUTH1` X.509 client-cert signature proof.
+    let plain_rx = std.bytes.Bytes.new()
+    let chal_line = ""
+    while true {
+        if find_lf(plain_rx.view_of()) is .Some(lf) {
+            chal_line = std.text.from_utf8_lossy(plain_rx.view_of()[0u64..lf])
+            plain_rx.consume(lf + 1u64)
+            break
+        }
+        let (ok_r, eof) = tls_recv_plain_blocking(fd, mut sess, mut wire_rx, mut plain_rx)
+        if !ok_r || eof {
+            sess.abort()
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+    }
+    if !chal_line.starts_with("MTLS1 ") {
+        sess.abort()
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let cb = std.bytes.of_str(chal_line)
+    let nonce_hex = std.text.from_utf8_lossy(cb[6u64..cb.len()]).trim()
+    let msg = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
+
+    let proof_opt: Option<(Vec<u8>, Vec<u8>)> = match rt.client_id {
+        .Some(cid) => {
+            if cid.chain.is_empty() {
+                .None
+            } else {
+                let sig_res: Result<Vec<u8>, tls.BadSignature> = try { .Ok(cid.key.sign(msg)?) } catch { e => .Err(e) }
+                match sig_res {
+                    .Ok(sig) => .Some((cid.chain[0].clone(), sig))
+                    .Err(_) => .None
+                }
+            }
+        }
+        .None => .None
+    }
+    let .Some((leaf_der, sig)) = proof_opt else {
+        sess.abort()
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    let auth_buf = std.bytes.Bytes.with_capacity(64u64 + leaf_der.len() + sig.len())
+    auth_buf.push_str("AUTH1 ${leaf_der.len()} ${sig.len()}\n")
+    auth_buf.push_bytes(leaf_der)
+    auth_buf.push_bytes(sig)
+    let wire_auth = std.bytes.Bytes.new()
+    if !tls_seal_chunks(mut sess, auth_buf.view_of(), mut wire_auth) {
+        sess.abort()
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let auth_sent = try { std.sys.Net.send(fd, wire_auth.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if !auth_sent {
+        sess.abort()
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+
+    let _ = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    peer_tx_tls_reset(mut rt, idx)
+    let prev = std.mem.replace(mut rt.tx_slots[idx], PeerTxTls.Active { session: move sess })
+    match move prev { .Plain => {}, .Active { session: s2 } => s2.abort() }
+    .Some(std.os.into_raw(move fd))
+}
+
+priv fn peer_tx_seal_and_send(mut rt: PeerMeshTls, idx: u64, raw_fd: i32, framed: [u8]) -> bool needs { std.sys.Net } {
+    if idx >= rt.tx_slots.len() { return false }
+    let taken = std.mem.replace(mut rt.tx_slots[idx], PeerTxTls.Plain)
+    match move taken {
+        .Active { session } => {
+            let wire_out = std.bytes.Bytes.new()
+            let sealed = tls_seal_chunks(mut session, framed, mut wire_out)
+            let sent = sealed && send_nonblocking_full(raw_fd, wire_out.view_of())
+            if sent {
+                let prev = std.mem.replace(mut rt.tx_slots[idx], PeerTxTls.Active { session: move session })
+                match move prev { .Plain => {}, .Active { session: s2 } => s2.abort() }
+                true
+            } else {
+                session.abort()
+                false
+            }
+        }
+        .Plain => false
+    }
+}
+
+/// Processes incoming wire bytes on a peer socket (`Handshaking` -> `AwaitingAuth` -> `Active`).
+/// Returns `(keep_open, auth_ready)`.
+priv fn peer_in_process_mtls(
+    mut rt: PeerMeshTls,
+    idx: u64,
+    raw_fd: i32,
+    mut wire_rx: std.bytes.Bytes,
+    mut plain_rx: std.bytes.Bytes,
+    now_s: i64,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Random } {
+    if idx >= rt.in_slots.len() { return (false, false) }
+    let wire_tx = std.bytes.Bytes.new()
+    let taken = std.mem.replace(mut rt.in_slots[idx], PeerInTls.Plain)
+    match move taken {
+        .Plain => (false, false)
+        .Handshaking { hs } => {
+            let step_res: Result<tls.ServerProgress, tls.Error> = try { .Ok(hs.step(mut wire_rx, mut wire_tx)?) } catch { e => .Err(e) }
+            if !wire_tx.is_empty() && !send_nonblocking_full(raw_fd, wire_tx.view_of()) {
+                match move step_res {
+                    .Ok(.NeedMore { hs: w }) => { let _ = w.abort() }
+                    .Ok(.Established { session, .. }) => session.abort()
+                    .Err(_) => {}
+                }
+                return (false, false)
+            }
+            match move step_res {
+                .Ok(.NeedMore { hs: next_hs }) => {
+                    let prev = std.mem.replace(mut rt.in_slots[idx], PeerInTls.Handshaking { hs: move next_hs })
+                    match move prev { .Plain => {}, .Handshaking { hs: h2 } => { let _ = h2.abort() }, .AwaitingAuth { session, .. } => session.abort(), .Active { session } => session.abort() }
+                    (true, false)
+                }
+                .Ok(.Established { session, .. }) => {
+                    let .Some(nonce) = rand_seed32() else { session.abort(); return (false, false) }
+                    let nonce_hex = bytes_to_hex(nonce[0u64..32u64])
+                    let chal_wire = std.bytes.Bytes.new()
+                    if !tls_seal_chunks(mut session, std.bytes.of_str("MTLS1 ${nonce_hex}\n"), mut chal_wire) {
+                        session.abort()
+                        return (false, false)
+                    }
+                    if !send_nonblocking_full(raw_fd, chal_wire.view_of()) {
+                        session.abort()
+                        return (false, false)
+                    }
+                    let prev = std.mem.replace(mut rt.in_slots[idx], PeerInTls.AwaitingAuth { session: move session, nonce_hex })
+                    match move prev { .Plain => {}, .Handshaking { hs: h2 } => { let _ = h2.abort() }, .AwaitingAuth { session: s2, .. } => s2.abort(), .Active { session: s3 } => s3.abort() }
+                    (true, false)
+                }
+                .Err(_) => (false, false)
+            }
+        }
+        .AwaitingAuth { session, nonce_hex } => {
+            let ok_dec = true
+            let eof = false
+            while !wire_rx.is_empty() {
+                let open_res: Result<tls.Opened, tls.Error> = try { .Ok(session.open(mut wire_rx, mut plain_rx, mut wire_tx)?) } catch { e => .Err(e) }
+                if !wire_tx.is_empty() {
+                    let _ = send_nonblocking_full(raw_fd, wire_tx.view_of())
+                    wire_tx.clear()
+                }
+                match open_res {
+                    .Ok(.NeedMore) => break
+                    .Ok(.Data) | .Ok(.Handled) => {}
+                    .Ok(.PeerClosed) => { eof = true; break }
+                    .Err(_) => { ok_dec = false; break }
+                }
+                if plain_rx.len() > 65_536u64 { ok_dec = false; break }
+            }
+            if !ok_dec || eof {
+                session.abort()
+                return (false, false)
+            }
+            let lf_opt = find_lf(plain_rx.view_of())
+            let .Some(lf) = lf_opt else {
+                let prev = std.mem.replace(mut rt.in_slots[idx], PeerInTls.AwaitingAuth { session: move session, nonce_hex })
+                match move prev { .Plain => {}, .Handshaking { hs: h2 } => { let _ = h2.abort() }, .AwaitingAuth { session: s2, .. } => s2.abort(), .Active { session: s3 } => s3.abort() }
+                return (true, false)
+            }
+            let auth_line = std.text.from_utf8_lossy(plain_rx.view_of()[0u64..lf]).trim()
+            let aparts = auth_line.split(" ")
+            if aparts.len() != 3u64 || aparts[0] != "AUTH1" {
+                session.abort()
+                return (false, false)
+            }
+            let clen = try { std.num.parse_u64(aparts[1])? } catch { std.Malformed { .. } => { session.abort(); return (false, false) }, std.Overflow { .. } => { session.abort(); return (false, false) } }
+            let slen = try { std.num.parse_u64(aparts[2])? } catch { std.Malformed { .. } => { session.abort(); return (false, false) }, std.Overflow { .. } => { session.abort(); return (false, false) } }
+            if clen == 0u64 || clen > 16_384u64 || slen == 0u64 || slen > 1024u64 {
+                session.abort()
+                return (false, false)
+            }
+            let total_auth = lf + 1u64 + clen + slen
+            if plain_rx.len() < total_auth {
+                let prev = std.mem.replace(mut rt.in_slots[idx], PeerInTls.AwaitingAuth { session: move session, nonce_hex })
+                match move prev { .Plain => {}, .Handshaking { hs: h2 } => { let _ = h2.abort() }, .AwaitingAuth { session: s2, .. } => s2.abort(), .Active { session: s3 } => s3.abort() }
+                return (true, false)
+            }
+            let pv = plain_rx.view_of()
+            let leaf_der = wire.clone_bytes(pv[(lf + 1u64)..(lf + 1u64 + clen)])
+            let sig = wire.clone_bytes(pv[(lf + 1u64 + clen)..total_auth])
+            plain_rx.consume(total_auth)
+
+            let chal_msg = std.bytes.of_str("blood-mtls-v1:${nonce_hex}")
+            if !verify_peer_proof(rt.ca_pem, leaf_der, chal_msg, sig, now_s) {
+                session.abort()
+                return (false, false)
+            }
+            let prev = std.mem.replace(mut rt.in_slots[idx], PeerInTls.Active { session: move session })
+            match move prev { .Plain => {}, .Handshaking { hs: h2 } => { let _ = h2.abort() }, .AwaitingAuth { session: s2, .. } => s2.abort(), .Active { session: s3 } => s3.abort() }
+            (true, true)
+        }
+        .Active { session } => {
+            let ok_dec = true
+            let eof = false
+            while !wire_rx.is_empty() {
+                let open_res: Result<tls.Opened, tls.Error> = try { .Ok(session.open(mut wire_rx, mut plain_rx, mut wire_tx)?) } catch { e => .Err(e) }
+                if !wire_tx.is_empty() {
+                    let _ = send_nonblocking_full(raw_fd, wire_tx.view_of())
+                    wire_tx.clear()
+                }
+                match open_res {
+                    .Ok(.NeedMore) => break
+                    .Ok(.Data) | .Ok(.Handled) => {}
+                    .Ok(.PeerClosed) => { eof = true; break }
+                    .Err(_) => { ok_dec = false; break }
+                }
+                if plain_rx.len() > MAX_PEER_RX_BYTES { ok_dec = false; break }
+            }
+            if !ok_dec || eof {
+                session.abort()
+                return (false, false)
+            }
+            let prev = std.mem.replace(mut rt.in_slots[idx], PeerInTls.Active { session: move session })
+            match move prev { .Plain => {}, .Handshaking { hs: h2 } => { let _ = h2.abort() }, .AwaitingAuth { session: s2, .. } => s2.abort(), .Active { session: s3 } => s3.abort() }
+            (true, true)
+        }
+    }
+}
