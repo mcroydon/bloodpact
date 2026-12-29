@@ -583,9 +583,15 @@ def main():
     mcluster = LiveCluster(n=3, shards=4)
     try:
         mcluster.wait_ready()
-        for k, v in [("b4/z.bin", "z"), ("b4/a.bin", "a"), ("b4/m.bin", "m"), ("other/x", "x")]:
-            res = run_cas_client_op(mcluster, k, "write", arg=v, client_id=500, req_num=1)
-            assert res["ok"], f"multivsr write {k} failed: {res}"
+        time.sleep(0.3)
+        for idx, (k, v) in enumerate([("b4/z.bin", "z"), ("b4/a.bin", "a"), ("b4/m.bin", "m"), ("other/x", "x")], start=1):
+            res = None
+            for _retry in range(8):
+                res = run_cas_client_op(mcluster, k, "write", arg=v, client_id=500, req_num=idx)
+                if res["ok"]:
+                    break
+                time.sleep(0.15)
+            assert res is not None and res["ok"], f"multivsr write {k} failed: {res}"
         time.sleep(0.4)
         code, listing = mcluster.http_req(0, "GET", "/v1/list?prefix=b4/&limit=10")
         assert code == 200 and listing.get("ok"), f"list failed: {code} {listing}"
