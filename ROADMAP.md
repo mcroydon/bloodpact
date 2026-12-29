@@ -16,9 +16,12 @@
 - [x] Live cluster TUI (`bloodpact --top`) showing per-shard views, primary leases, snapshot counters, SWIM LHM, and PAR repair counters
 - [x] `.toml` / `.yml` / `.json` node & cluster config loader (`pkg/config`)
 
-## v0.3.0 — Production Security, Rebalancing & Observability
+## v0.3.0 — Pure-Blood Peer mTLS 1.3 Mesh & OpenTelemetry Tracing ✅ (Current)
+- [x] **Mutual TLS 1.3 peer transport (`pkg/node/peer_mtls.blood`):** Pure-Blood `pkg/tls` + `MTLS1`/`AUTH1` CA-verified X.509 authentication across the SWIM/VSR mesh (`--peer-ca`/`--peer-cert`/`--peer-key`/`--peer-sni`)
+- [x] **OpenTelemetry OTLP/HTTP tracing (`pkg/node/otel.blood`):** W3C `traceparent` + OTLP/HTTP JSON span export on `/v1/kv/*` & `/v1/cas/*`
+- [x] **Live 3-node mTLS + rogue-CA rejection + OTEL CI probe (`tools/mtls_otel_probe.py`)**
+
+## Next Priorities (v0.3.x Backlog)
 - [ ] Pluggable `StateMachine` trait so `b4`, `bloodkey`, and `bloodmist` can embed `pkg/vsr`/`pkg/multivsr` with custom commands
-- [ ] Mutual TLS 1.3 peer transport (`pkg/tls`)
 - [ ] Whole-shard migration protocol (snapshot transfer + atomic 3-node group replica swap when scaling physical nodes up/down)
-- [ ] OpenTelemetry OTLP tracing (`pkg/otel`) across view changes, quorum commits, and PAR repairs
 - [ ] Multi-key `elle` transactional checker in Clojure Jepsen CI workflow
