@@ -21,6 +21,7 @@
                     [tests :as tests]]
             [jepsen.control.util :as cu]
             [jepsen.os.debian :as debian]
+            [jepsen.tests.cycle.append :as append]
             [knossos.model :as model]))
 
 (def dir        "/opt/bloodpact")
@@ -156,6 +157,59 @@
   (teardown! [_ _test])
   (close! [_ _test]))
 
+(defrecord ElleAppendClient [node client-id req-counter]
+  client/Client
+  (open! [this _test node]
+    (assoc this
+           :node node
+           :client-id (+ 500000 (rand-int 1000000))
+           :req-counter (atom 0)))
+
+  (setup! [this _test] this)
+
+  (invoke! [_ _test op]
+    (let [rnum    (swap! req-counter inc)
+          base    (str "http://" node ":" http-port)
+          headers {"X-Client-Id"   (str client-id)
+                   "X-Request-Num" (str rnum)
+                   "Content-Type"  "application/json"}
+          payload (json/generate-string
+                    {:ops (mapv (fn [[f k v]]
+                                  (if (= f :r)
+                                    ["r" (str "k" k)]
+                                    ["append" (str "k" k) v]))
+                                (:value op))})
+          opts    {:headers          headers
+                   :body             payload
+                   :socket-timeout   3500
+                   :conn-timeout     1000
+                   :throw-exceptions false}]
+      (try
+        (let [resp (http/post (str base "/v1/txn") opts)
+              body (try (json/parse-string (:body resp) true) (catch Exception _ {}))]
+          (cond
+            (and (= 200 (:status resp)) (:ok body))
+            (let [out-txn (mapv (fn [[f k v]]
+                                  (let [ki (Long/parseLong (subs k 1))]
+                                    (if (= f "r")
+                                      [:r ki (when (seq v) (vec v))]
+                                      [:append ki v])))
+                                (:ops body))]
+              (assoc op :type :ok :value out-txn))
+
+            (= 409 (:status resp))
+            (assoc op :type :fail :error :not-leader)
+
+            :else
+            (assoc op :type :info :error [:http (:status resp)])))
+        (catch java.net.SocketTimeoutException _
+          (assoc op :type :info :error :timeout))
+        (catch java.io.IOException e
+          (assoc op :type :info :error (.getMessage e))))))
+
+  (teardown! [_ _test])
+  (close! [_ _test]))
+
 (defn bitflip-nemesis
   "Nemesis that stops a random bloodpact node, flips a byte inside shard_0.wal
    payload on disk, and restarts the node to verify Protocol-Aware Recovery (PAR)."
@@ -200,37 +254,57 @@
     (nemesis/partition-random-halves)))
 
 (defn bloodpact-test
-  "Constructs a Jepsen test map for bloodpact."
+  "Constructs a Jepsen test map for bloodpact (:cas-register or :elle-append)."
   [opts]
-  (let [nk (:nemesis-kind opts :partition)]
-    (merge tests/noop-test
-           opts
-           {:name            (str "bloodpact-" (name nk))
-            :os              debian/os
-            :db              (bloodpact-db)
-            :client          (->CasRegisterClient nil nil nil)
-            :nemesis         (make-nemesis nk)
-            :pure-generators true
-            :checker         (checker/compose
-                               {:linear     (checker/linearizable {:model (model/cas-register)})
-                                :stats      (checker/stats)
-                                :exceptions (checker/unhandled-exceptions)})
-            :generator       (->> (gen/mix [r w cas])
-                                  (gen/stagger 1/15)
-                                  (gen/nemesis
-                                    (if (= nk :bitflip)
-                                      (cycle [(gen/sleep 5)
-                                              {:type :info, :f :bitflip}
-                                              (gen/sleep 8)])
-                                      (cycle [(gen/sleep 5)
-                                              {:type :info, :f :start}
-                                              (gen/sleep 5)
-                                              {:type :info, :f :stop}])))
-                                  (gen/time-limit (:time-limit opts 30)))})))
+  (let [nk       (:nemesis-kind opts :partition)
+        wk       (:workload opts :cas-register)
+        nem-gen  (if (= nk :bitflip)
+                   (cycle [(gen/sleep 5) {:type :info, :f :bitflip} (gen/sleep 8)])
+                   (cycle [(gen/sleep 5) {:type :info, :f :start} (gen/sleep 5) {:type :info, :f :stop}]))]
+    (if (= wk :elle-append)
+      (let [wl (append/test {:key-count 4
+                             :max-txn-length 4
+                             :max-writes-per-key 64
+                             :consistency-models [:strict-serializable]})]
+        (merge tests/noop-test
+               opts
+               {:name            (str "bloodpact-elle-" (name nk))
+                :os              debian/os
+                :db              (bloodpact-db)
+                :client          (->ElleAppendClient nil nil nil)
+                :nemesis         (make-nemesis nk)
+                :pure-generators true
+                :checker         (checker/compose
+                                   {:workload   (:checker wl)
+                                    :stats      (checker/stats)
+                                    :exceptions (checker/unhandled-exceptions)})
+                :generator       (->> (:generator wl)
+                                      (gen/stagger 1/15)
+                                      (gen/nemesis nem-gen)
+                                      (gen/time-limit (:time-limit opts 30)))}))
+      (merge tests/noop-test
+             opts
+             {:name            (str "bloodpact-" (name nk))
+              :os              debian/os
+              :db              (bloodpact-db)
+              :client          (->CasRegisterClient nil nil nil)
+              :nemesis         (make-nemesis nk)
+              :pure-generators true
+              :checker         (checker/compose
+                                 {:linear     (checker/linearizable {:model (model/cas-register)})
+                                  :stats      (checker/stats)
+                                  :exceptions (checker/unhandled-exceptions)})
+              :generator       (->> (gen/mix [r w cas])
+                                    (gen/stagger 1/15)
+                                    (gen/nemesis nem-gen)
+                                    (gen/time-limit (:time-limit opts 30)))}))))
 
 (def cli-opts
   [["-b" "--binary PATH" "Path to Linux bloodpact binary"
     :default "/opt/bloodpact/bloodpact"]
+   ["-w" "--workload KIND" "Workload: cas-register or elle-append"
+    :default :cas-register
+    :parse-fn keyword]
    ["-n" "--nemesis-kind KIND" "Nemesis kind: partition, pause, or bitflip"
     :default :partition
     :parse-fn keyword]

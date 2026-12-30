@@ -241,3 +241,39 @@ test "vsr: online whole-shard replica migration swaps group [0,1,2] -> [0,1,3] w
     assert(nodes[3].store.get("mig/k1") == .Some(wire.str_bytes("before")))
     assert(nodes[3].store.digest() == nodes[0].store.digest())
 }
+
+test "vsr: atomic multi-key Elle list-append transaction round-trip" {
+    let r = Replica.new(Config.default(0u32, 0u32, 1u32))
+    let a1 = r.on_client_request(ClientRequest {
+        client_id: 42u64,
+        request_num: 1u64,
+        cmd: .Txn { ops: [.Append { key: "k0", value: 1i64 }, .Append { key: "k1", value: 10i64 }, .Read { key: "k0" }] },
+    }, 10u64)
+    assert(a1.len() >= 2u64 && r.commit_num == 1u64)
+    let a2 = r.on_client_request(ClientRequest {
+        client_id: 42u64,
+        request_num: 2u64,
+        cmd: .Txn { ops: [.Append { key: "k0", value: 2i64 }, .Read { key: "k0" }, .Read { key: "k1" }] },
+    }, 20u64)
+    let saw_k0 = false
+    for i in 0u64..a2.len() {
+        match a2[i] {
+            .ReplyClient { reply } => match reply.reply {
+                .TxnResult { results } => {
+                    assert(results.len() == 3u64)
+                    match results[1u64] {
+                        .ReadList { key, values } => {
+                            if key == "k0" && values.len() == 2u64 && values[0u64] == 1i64 && values[1u64] == 2i64 {
+                                saw_k0 = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+    assert(saw_k0)
+}

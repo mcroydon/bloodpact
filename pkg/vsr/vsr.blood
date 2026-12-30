@@ -792,6 +792,17 @@ priv fn cmd_within_limits(cmd: Command) -> bool {
             }
             std.bytes.of_str(key).len() <= MAX_KEY_LEN && exp_ok && value.len() <= MAX_VALUE_LEN
         }
+        .Txn { ops } => {
+            if ops.is_empty() || ops.len() > 32u64 { return false }
+            for i in 0u64..ops.len() {
+                let klen = match ops[i] {
+                    .Read { key } => std.bytes.of_str(key).len()
+                    .Append { key, .. } => std.bytes.of_str(key).len()
+                }
+                if klen == 0u64 || klen > MAX_KEY_LEN { return false }
+            }
+            true
+        }
     }
 }
 

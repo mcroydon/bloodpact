@@ -317,6 +317,28 @@ priv fn format_reply_json(rep: vsr.ClientReply, peers: Vec<PeerEndpoint>) -> (st
             }
             ("200 OK", "{\"ok\":true,\"swapped\":${sw},\"current\":${cur_json},\"view\":${rep.view},\"op\":${rep.op}}\n")
         }
+        .TxnResult { results } => {
+            let ops_j = "["
+            for i in 0u64..results.len() {
+                if i > 0u64 { ops_j = "${ops_j}," }
+                match results[i] {
+                    .ReadList { key, values } => {
+                        let vs = "["
+                        for vi in 0u64..values.len() {
+                            if vi > 0u64 { vs = "${vs}," }
+                            vs = "${vs}${values[vi]}"
+                        }
+                        vs = "${vs}]"
+                        ops_j = "${ops_j}[\"r\",\"${json_escape(key)}\",${vs}]"
+                    }
+                    .Appended { key, value } => {
+                        ops_j = "${ops_j}[\"append\",\"${json_escape(key)}\",${value}]"
+                    }
+                }
+            }
+            ops_j = "${ops_j}]"
+            ("200 OK", "{\"ok\":true,\"ops\":${ops_j},\"view\":${rep.view},\"op\":${rep.op}}\n")
+        }
         .NotLeader { leader_hint } => {
             let lhttp = if leader_hint.to_u64() < peers.len() { peers[leader_hint.to_u64()].http_addr.clone() } else { "" }
             ("409 Conflict", "{\"ok\":false,\"error\":\"not_leader\",\"leader\":${leader_hint},\"leader_http\":\"${json_escape(lhttp)}\",\"view\":${rep.view}}\n")
@@ -553,6 +575,69 @@ priv fn url_decode(s: str) -> str {
         i = i + 1u64
     }
     std.text.from_utf8_lossy(out)
+}
+
+priv fn parse_txn_body(body: [u8]) -> Option<Vec<vsr.TxnOp>> {
+    let s = std.text.from_utf8_lossy(body).trim()
+    if s.is_empty() { return .None }
+    let ops: Vec<vsr.TxnOp> = []
+    // Support JSON array/object `{"ops":[["r","k1"],["append","k2",7]]}` OR line format `r k1\nappend k2 7`.
+    if s.starts_with("{") || s.starts_with("[") {
+        let b = std.bytes.of_str(s)
+        let i = 0u64
+        while i < b.len() {
+            // Find inner micro-op tuple `["r",...]` or `["append",...]`
+            if b[i] == 91u8 && i + 1u64 < b.len() && b[i + 1u64] == 34u8 {
+                let end_opt: Option<u64> = for j in (i + 1u64)..b.len() {
+                    if b[j] == 93u8 { break .Some(j) }
+                } else { .None }
+                let .Some(end_i) = end_opt else { return .None }
+                let inner = std.text.from_utf8_lossy(b[(i + 1u64)..end_i])
+                let parts = inner.split(",")
+                if parts.len() >= 2u64 {
+                    let kind = parts[0u64].trim().replace("\"", "")
+                    let key = parts[1u64].trim().replace("\"", "")
+                    if kind == "r" && !key.is_empty() {
+                        ops.push(.Read { key })
+                    } else if kind == "append" && !key.is_empty() && parts.len() >= 3u64 {
+                        let vs = parts[2u64].trim().replace("\"", "")
+                        let v_opt: Option<i64> = try { .Some(std.num.parse_i64(vs)?) } catch {
+                            std.Malformed { .. } => .None
+                            std.Overflow { .. } => .None
+                        }
+                        let .Some(val) = v_opt else { return .None }
+                        ops.push(.Append { key, value: val })
+                    } else {
+                        return .None
+                    }
+                }
+                i = end_i + 1u64
+            } else {
+                i = i + 1u64
+            }
+        }
+    } else {
+        let lines = s.split("\n")
+        for li in 0u64..lines.len() {
+            let ln = lines[li].trim()
+            if ln.is_empty() { continue }
+            let parts = ln.split(" ")
+            if parts.len() >= 2u64 && parts[0u64] == "r" {
+                ops.push(.Read { key: parts[1u64].clone() })
+            } else if parts.len() >= 3u64 && parts[0u64] == "append" {
+                let v_opt: Option<i64> = try { .Some(std.num.parse_i64(parts[2u64])?) } catch {
+                    std.Malformed { .. } => .None
+                    std.Overflow { .. } => .None
+                }
+                let .Some(val) = v_opt else { return .None }
+                ops.push(.Append { key: parts[1u64].clone(), value: val })
+            } else {
+                return .None
+            }
+        }
+    }
+    if ops.is_empty() || ops.len() > 32u64 { return .None }
+    .Some(ops)
 }
 
 priv fn build_shards_json(config: Config, mvsr: multivsr.Node) -> str {
@@ -1113,6 +1198,31 @@ pub fn run(config: Config) -> u8 needs {
                                     }
                                 }
                             }
+                            continue
+                        } else if path == "/v1/txn" && method == "POST" {
+                            let .Some(txn_ops) = parse_txn_body(body_bytes) else {
+                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid_txn\"}\n", keep_alive)
+                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                continue
+                            }
+                            let cid = parse_header_u64(head_str, "x-client-id") ?? next_local_cid
+                            next_local_cid = next_local_cid + 1u64
+                            let rnum = parse_header_u64(head_str, "x-request-num") ?? 1u64
+                            pending.push(PendingHttp {
+                                slot_idx: si,
+                                client_id: cid,
+                                request_num: rnum,
+                                started_ms: now_ms,
+                                keep_alive,
+                            })
+                            otel_record_vsr_op(mut otel_rt, method, path, parse_header_str(head_str, "traceparent") ?? "", now_ms)
+                            let acts = mvsr.on_client_request(vsr.ClientRequest {
+                                client_id: cid,
+                                request_num: rnum,
+                                cmd: .Txn { ops: txn_ops },
+                            }, now_ms)
+                            process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+                            if !http_slots[si].alive { break }
                             continue
                         } else if path.starts_with("/v1/kv/") || path.starts_with("/v1/cas/") {
                             let pb = std.bytes.of_str(path)

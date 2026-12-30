@@ -21,6 +21,7 @@ pub fn shard_for_command(cmd: vsr.Command, num_shards: u32) -> u32 {
         .Put { key, .. } => shard_for_key(key, num_shards)
         .Delete { key } => shard_for_key(key, num_shards)
         .Cas { key, .. } => shard_for_key(key, num_shards)
+        .Txn { .. } => 0u32
     }
 }
 

@@ -27,5 +27,7 @@
 - [x] **Peer mTLS 1.3 symmetric-dial deadlock fix (`pkg/node/peer_mtls.blood`):** Non-blocking outbound mTLS 1.3 handshake with randomized 180–360 ms deadline jitter preventing simultaneous peer-startup deadlocks
 - [x] **Live 4-node RF=3 shard migration & failover probe (`tools/migration_probe.py`)**
 
-## Next Priorities (v0.3.x Backlog)
-- [ ] Multi-key `elle` transactional checker in Clojure Jepsen CI workflow
+## v0.3.2 — Atomic Multi-Key Transactions & Elle Transactional Checker ✅ (Current)
+- [x] **Atomic Multi-Key `list-append` Transactions (`POST /v1/txn`, `Command.Txn`):** Single-VSR-entry atomic multi-key read/append transactions (`pkg/vsr/state.blood`, `pkg/node/node.blood`) preserving strict serializability across leader failover
+- [x] **Clojure Jepsen + Elle Checker (`jepsen/project.clj`, `jepsen/src/jepsen/bloodpact.clj`):** Added `elle "0.2.1"` & `--workload elle-append` (`:strict-serializable`) alongside `--workload cas-register`
+- [x] **Live 5-Node Elle Cycle-Detector CI Suite (`tools/elle_txn_probe.py`):** Runs concurrent multi-key `[r, append]` transactions under live `SIGKILL` primary failover + `SIGSTOP`/`SIGCONT` nemesis and proves Adya/Elle `ww` + `wr` + `rw` + `rt` dependency-graph acyclicity (zero `G0`/`G1`/`G2`, zero lost updates, zero incompatible prefixes)

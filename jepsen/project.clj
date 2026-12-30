@@ -6,6 +6,7 @@
   :dependencies [[org.clojure/clojure "1.11.1"]
                  [jepsen "0.3.8"]
                  [knossos "0.3.12"]
+                 [elle "0.2.1"]
                  [clj-http "3.13.0"]
                  [cheshire "5.13.0"]]
   :main jepsen.bloodpact

@@ -58,3 +58,6 @@ jobs:
 
       - name: Run live 4-node RF=3 online whole-shard migration & failover probe
         run: python3 tools/migration_probe.py ./target/bloodpact
+
+      - name: Run live 5-node Multi-Key Elle strict-serializability transactional checker
+        run: python3 tools/elle_txn_probe.py ./target/bloodpact

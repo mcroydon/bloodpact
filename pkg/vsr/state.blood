@@ -4,6 +4,18 @@
 /// and S3 `If-None-Match: *`), deterministic snapshots, and BLAKE3 state digests.
 namespace vsr;
 
+/// Atomic multi-key transactional micro-operation (`elle` `list-append` model).
+pub enum TxnOp {
+    Read { key: str }
+    Append { key: str, value: i64 }
+}
+
+/// Result of one transactional micro-operation.
+pub enum TxnOpResult {
+    ReadList { key: str, values: Vec<i64> }
+    Appended { key: str, value: i64 }
+}
+
 /// Replicated state-machine command.
 pub enum Command {
     Noop
@@ -11,6 +23,7 @@ pub enum Command {
     Put { key: str, value: Vec<u8> }
     Delete { key: str }
     Cas { key: str, expected: Option<Vec<u8>>, value: Vec<u8> }
+    Txn { ops: Vec<TxnOp> }
 }
 
 /// Deterministic reply produced by applying a `Command`.
@@ -18,6 +31,7 @@ pub enum Reply {
     Ok
     Value { value: Option<Vec<u8>> }
     CasResult { swapped: bool, current: Option<Vec<u8>> }
+    TxnResult { results: Vec<TxnOpResult> }
     NotLeader { leader_hint: u32 }
     Busy
 }
@@ -42,6 +56,16 @@ pub fn Command.clone_cmd(this: Command) -> Command {
             }
             .Cas { key: key.clone(), expected: exp_c, value: wire.clone_bytes(value) }
         }
+        .Txn { ops } => {
+            let out: Vec<TxnOp> = Vec.with_capacity(ops.len())
+            for i in 0u64..ops.len() {
+                match ops[i] {
+                    .Read { key } => out.push(.Read { key: key.clone() })
+                    .Append { key, value } => out.push(.Append { key: key.clone(), value })
+                }
+            }
+            .Txn { ops: out }
+        }
     }
 }
 
@@ -61,6 +85,16 @@ pub fn Reply.clone_reply(this: Reply) -> Reply {
                 .None => .None
             }
             .CasResult { swapped, current: c }
+        }
+        .TxnResult { results } => {
+            let out: Vec<TxnOpResult> = Vec.with_capacity(results.len())
+            for i in 0u64..results.len() {
+                match results[i] {
+                    .ReadList { key, values } => out.push(.ReadList { key: key.clone(), values: values.clone() })
+                    .Appended { key, value } => out.push(.Appended { key: key.clone(), value })
+                }
+            }
+            .TxnResult { results: out }
         }
         .NotLeader { leader_hint } => .NotLeader { leader_hint }
         .Busy => .Busy
@@ -95,6 +129,23 @@ pub fn encode_command(mut w: wire.Writer, cmd: Command) {
             }
             w.put_bytes(value)
         }
+        .Txn { ops } => {
+            w.put_u8(5u8)
+            w.put_u32_le(ops.len().to_u32())
+            for i in 0u64..ops.len() {
+                match ops[i] {
+                    .Read { key } => {
+                        w.put_u8(1u8)
+                        w.put_str(key)
+                    }
+                    .Append { key, value } => {
+                        w.put_u8(2u8)
+                        w.put_str(key)
+                        w.put_u64_le(value.to_u64())
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -118,6 +169,24 @@ pub fn decode_command(mut r: wire.Reader) -> Command fails { wire.Error } {
         let expected: Option<Vec<u8>> = if has_exp { .Some(r.read_bytes()?) } else { .None }
         let value = r.read_bytes()?
         .Cas { key, expected, value }
+    } else if tag == 5u8 {
+        let n = r.read_u32_le()?.to_u64()
+        if n > 64u64 { fail wire.Error.PayloadTooLarge }
+        let ops: Vec<TxnOp> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            let ot = r.read_u8()?
+            if ot == 1u8 {
+                let key = r.read_str()?
+                ops.push(.Read { key })
+            } else if ot == 2u8 {
+                let key = r.read_str()?
+                let val = r.read_u64_le()?.to_i64()
+                ops.push(.Append { key, value: val })
+            } else {
+                fail wire.Error.InvalidTag
+            }
+        }
+        .Txn { ops }
     } else {
         fail wire.Error.InvalidTag
     }
@@ -237,7 +306,53 @@ pub fn KvStore.apply(mut this: KvStore, cmd: Command) -> Reply {
                 .CasResult { swapped: false, current: cur }
             }
         }
+        .Txn { ops } => {
+            let results: Vec<TxnOpResult> = Vec.with_capacity(ops.len())
+            for i in 0u64..ops.len() {
+                match ops[i] {
+                    .Read { key } => {
+                        let vals = parse_csv_i64(this.get(key))
+                        results.push(.ReadList { key: key.clone(), values: vals })
+                    }
+                    .Append { key, value } => {
+                        let cur = parse_csv_i64(this.get(key))
+                        cur.push(value)
+                        this.put(key, encode_csv_i64(cur))
+                        results.push(.Appended { key: key.clone(), value })
+                    }
+                }
+            }
+            .TxnResult { results }
+        }
     }
+}
+
+priv fn parse_csv_i64(raw_opt: Option<Vec<u8>>) -> Vec<i64> {
+    let .Some(raw) = raw_opt else { return [] }
+    let s = std.text.from_utf8_lossy(raw).trim()
+    if s.is_empty() { return [] }
+    let parts = s.split(",")
+    let out: Vec<i64> = Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            let v_opt: Option<i64> = try { .Some(std.num.parse_i64(p)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if v_opt is .Some(v) { out.push(v) }
+        }
+    }
+    out
+}
+
+priv fn encode_csv_i64(vals: Vec<i64>) -> Vec<u8> {
+    let s = ""
+    for i in 0u64..vals.len() {
+        if i > 0u64 { s = "${s}," }
+        s = "${s}${vals[i]}"
+    }
+    std.bytes.of_str(s)
 }
 
 /// Lists all entries whose key begins with `prefix` (in sorted order, ready for `b4` ListObjectsV2).
