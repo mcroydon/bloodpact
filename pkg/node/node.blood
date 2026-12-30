@@ -196,7 +196,7 @@ priv fn send_peer_frame(
     tag: u8,
     payload: [u8],
     now_ms: u64,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, tls.Tls } {
     let idx = to_id.to_u64()
     if idx >= peers.len() || idx >= peer_tx.len() { return }
     let tbytes = std.bytes.of_str(cluster_token)
@@ -381,7 +381,7 @@ priv fn process_vsr_actions(
     mut poll: std.sys.Poller,
     config: Config,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     for i in 0u64..actions.len() {
         let sa = actions[i].clone()
         match sa.action {
@@ -674,7 +674,7 @@ priv fn build_health_json(config: Config, mvsr: multivsr.Node, sw: swim.Node) ->
 
 /// Runs a live `bloodpact` cluster node (HTTP/1.1 client API + framed TCP SWIM/VSR mesh + WAL).
 pub fn run(config: Config) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls
 } fails { RunError } {
     if !config.data_dir.is_empty() {
         try { wal.ensure_dir(config.data_dir)? } catch {
