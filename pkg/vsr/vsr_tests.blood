@@ -121,3 +121,123 @@ test "security: spoofed sender, extreme view-jump DoS, tampered snapshot, and ov
     let acts4 = r.on_client_request(ClientRequest { client_id: 1u64, request_num: 1u64, cmd: .Get { key: big_k } }, 100u64)
     assert(acts4.len() == 1u64 && r.op_num == 0u64)
 }
+
+@derive(Copy)
+priv struct CounterSm {
+    count: u64
+}
+
+impl StateMachine for CounterSm {
+    fn apply_cmd(mut this: CounterSm, cmd: Command) -> Reply {
+        match cmd {
+            .Put { .. } => {
+                this.count = this.count + 1u64
+                .Ok
+            }
+            .Get { .. } => .Value { value: .Some(wire.str_bytes("${this.count}")) }
+            _ => .Ok
+        }
+    }
+
+    fn take_state_bytes(this: CounterSm) -> Vec<u8> {
+        let w = wire.Writer.new()
+        w.put_u64_le(this.count)
+        w.into_bytes()
+    }
+
+    fn load_state_bytes(mut this: CounterSm, data: [u8]) fails { wire.Error } {
+        let r = wire.Reader.new(data)
+        this.count = r.read_u64_le()?
+    }
+
+    fn state_digest(this: CounterSm) -> wire.Hash128 {
+        wire.blake3_128(this.take_state_bytes())
+    }
+}
+
+test "vsr: pluggable StateMachine trait supports custom deterministic state machines" {
+    let sm = CounterSm { count: 0u64 }
+    let e1 = LogEntry.new(1u64, 0u64, wire.HASH_ZERO, 1u64, 1u64, .Put { key: "a", value: wire.str_bytes("1") })
+    let e2 = LogEntry.new(2u64, 0u64, e1.checksum, 1u64, 2u64, .Put { key: "b", value: wire.str_bytes("2") })
+    let e3 = LogEntry.new(3u64, 0u64, e2.checksum, 1u64, 3u64, .Get { key: "any" })
+    let reps = apply_replicated_log(mut sm, [e1, e2, e3])
+    assert(reps.len() == 3u64)
+    assert(sm.count == 2u64)
+    let snap = sm.take_state_bytes()
+    let restored = CounterSm { count: 0u64 }
+    restored.load_state_bytes(snap)?
+    assert(restored.count == 2u64 && restored.state_digest() == sm.state_digest())
+}
+
+test "vsr: online whole-shard replica migration swaps group [0,1,2] -> [0,1,3] with BLAKE3 snapshot" {
+    let grp: Vec<u32> = [0u32, 1u32, 2u32]
+    let nodes: Vec<Replica> = [
+        Replica.with_group(Config.default(0u32, 0u32, 3u32), grp),
+        Replica.with_group(Config.default(0u32, 1u32, 3u32), grp),
+        Replica.with_group(Config.default(0u32, 2u32, 3u32), grp),
+        Replica.with_group(Config.default(0u32, 3u32, 3u32), grp),
+    ]
+    assert(nodes[0].is_primary())
+    assert(!nodes[3].is_member())
+
+    // Commit one write on [0, 1, 2].
+    let a0 = nodes[0].on_client_request(ClientRequest {
+        client_id: 1u64,
+        request_num: 1u64,
+        cmd: .Put { key: "mig/k1", value: wire.str_bytes("before") },
+    }, 10u64)
+    for i in 0u64..a0.len() {
+        match a0[i] {
+            .Send { to, msg } => {
+                let raw = encode_msg(msg)
+                let dec = decode_msg(raw)?
+                let backs = nodes[to.to_u64()].on_message(dec, 15u64)
+                for bi in 0u64..backs.len() {
+                    match backs[bi] {
+                        .Send { to: bt, msg: bm } => {
+                            let _ = nodes[bt.to_u64()].on_message(decode_msg(encode_msg(bm))?, 20u64)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert(nodes[0].store.get("mig/k1") == .Some(wire.str_bytes("before")))
+
+    // Migrate shard 0 replica 2 -> 3 (simulating dead node 2: only deliver to 1 and 3!).
+    let .Ok(m_acts) = nodes[0].start_shard_migration(2u32, 3u32, 30u64) else { assert(false); return }
+    let completed = false
+    for i in 0u64..m_acts.len() {
+        match m_acts[i] {
+            .Send { to, msg } => {
+                if to == 2u32 { continue } // Node 2 is offline/dead!
+                let dec = decode_msg(encode_msg(msg))?
+                let resp = nodes[to.to_u64()].on_message(dec, 35u64)
+                for ri in 0u64..resp.len() {
+                    match resp[ri] {
+                        .Send { to: rt, msg: rm } => {
+                            let fin = nodes[rt.to_u64()].on_message(decode_msg(encode_msg(rm))?, 40u64)
+                            for fi in 0u64..fin.len() {
+                                match fin[fi] {
+                                    .MigrationComplete { epoch, new_node, .. } => {
+                                        if epoch == 1u64 && new_node == 3u32 { completed = true }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert(completed)
+    assert(nodes[3].is_member())
+    assert(nodes[3].config_epoch == 1u64)
+    assert(nodes[3].store.get("mig/k1") == .Some(wire.str_bytes("before")))
+    assert(nodes[3].store.digest() == nodes[0].store.digest())
+}

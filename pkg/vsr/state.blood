@@ -286,3 +286,39 @@ pub fn KvStore.digest(this: KvStore) -> wire.Hash128 {
     let snap = this.snapshot_bytes()
     wire.blake3_128(snap)
 }
+
+/// Pluggable deterministic state-machine contract for embedding `pkg/vsr` / `pkg/multivsr`
+/// with custom replicated commands, snapshots, and integrity digests (`caps: []`).
+pub trait StateMachine {
+    fn apply_cmd(mut this: Self, cmd: Command) -> Reply
+    fn take_state_bytes(this: Self) -> Vec<u8>
+    fn load_state_bytes(mut this: Self, data: [u8]) fails { wire.Error }
+    fn state_digest(this: Self) -> wire.Hash128
+}
+
+impl StateMachine for KvStore {
+    fn apply_cmd(mut this: KvStore, cmd: Command) -> Reply {
+        this.apply(cmd)
+    }
+
+    fn take_state_bytes(this: KvStore) -> Vec<u8> {
+        this.snapshot_bytes()
+    }
+
+    fn load_state_bytes(mut this: KvStore, data: [u8]) fails { wire.Error } {
+        this = KvStore.restore_snapshot(data)?
+    }
+
+    fn state_digest(this: KvStore) -> wire.Hash128 {
+        this.digest()
+    }
+}
+
+/// Replays a slice of committed `LogEntry` records into any `StateMachine` implementation.
+pub fn apply_replicated_log<S: StateMachine>(mut sm: S, entries: [LogEntry]) -> Vec<Reply> {
+    let out: Vec<Reply> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        out.push(sm.apply_cmd(entries[i].cmd.clone_cmd()))
+    }
+    out
+}

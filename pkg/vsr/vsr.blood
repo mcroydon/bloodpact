@@ -260,6 +260,21 @@ pub enum Msg {
         op: u64
         from: u32
     }
+    ShardReconfig {
+        shard_id: u32
+        epoch: u64
+        view: u64
+        from: u32
+        old_node: u32
+        new_node: u32
+        new_group: Vec<u32>
+        snapshot: Snapshot
+    }
+    ShardReconfigOk {
+        shard_id: u32
+        epoch: u64
+        from: u32
+    }
 }
 
 /// Side-effect actions emitted by the sans-I/O VSR replica for the runtime shell (or DST simulator).
@@ -268,6 +283,14 @@ pub enum Action {
     PersistEntry { entry: LogEntry }
     PersistSnapshot { snapshot: Snapshot }
     ReplyClient { reply: ClientReply }
+    MigrationComplete {
+        shard_id: u32
+        epoch: u64
+        old_node: u32
+        new_node: u32
+        new_group: Vec<u32>
+        snapshot_op: u64
+    }
 }
 
 priv struct ClientSession {
@@ -304,6 +327,9 @@ priv struct RecoveryRecord {
 /// Pure sans-I/O VSR + PAR replica state machine.
 pub struct Replica {
     pub config: Config
+    pub group: Vec<u32>
+    pub config_epoch: u64
+    pub migrations_completed: u64
     pub status: ReplicaStatus
     pub view: u64
     pub normal_view: u64
@@ -329,15 +355,37 @@ pub struct Replica {
     priv last_heartbeat_ms: u64
     priv last_repair_ms: u64
     priv sent_dvc_for_view: u64
+    priv pending_reconfig_epoch: u64
+    priv pending_reconfig_old: u32
+    priv pending_reconfig_new: u32
+    priv pending_reconfig_op: u64
+    priv pending_reconfig_acks: Vec<u32>
+    priv pending_reconfig_done: bool
 }
 
 pub fn Replica.new(config: Config) -> Replica {
-    let acks: Vec<u64> = Vec.with_capacity(config.replica_count.to_u64())
-    for _ in 0u32..config.replica_count {
+    let group: Vec<u32> = Vec.with_capacity(config.replica_count.to_u64())
+    for i in 0u32..config.replica_count {
+        group.push(i)
+    }
+    Replica.with_group(config, group)
+}
+
+/// Constructs a VSR replica with an explicit physical-node replica group `group`
+/// (enabling RF < N clusters and online whole-shard replica migration).
+pub fn Replica.with_group(config: Config, group: Vec<u32>) -> Replica {
+    let eff_group: Vec<u32> = if group.is_empty() { [0u32] } else { group.clone() }
+    let cfg = config
+    cfg.replica_count = eff_group.len().to_u32()
+    let acks: Vec<u64> = Vec.with_capacity(eff_group.len())
+    for _ in 0u64..eff_group.len() {
         acks.push(0u64)
     }
     Replica {
-        config,
+        config: cfg,
+        group: eff_group,
+        config_epoch: 0u64,
+        migrations_completed: 0u64,
         status: .Normal,
         view: 0u64,
         normal_view: 0u64,
@@ -363,6 +411,12 @@ pub fn Replica.new(config: Config) -> Replica {
         last_heartbeat_ms: 0u64,
         last_repair_ms: 0u64,
         sent_dvc_for_view: 0u64,
+        pending_reconfig_epoch: 0u64,
+        pending_reconfig_old: 0u32,
+        pending_reconfig_new: 0u32,
+        pending_reconfig_op: 0u64,
+        pending_reconfig_acks: [],
+        pending_reconfig_done: true,
     }
 }
 
@@ -385,7 +439,21 @@ pub fn Replica.from_snapshot_and_wal(
     corrupt_ops: Vec<u64>,
     nonce: u64,
 ) -> Replica {
-    let r = Replica.new(config)
+    let group: Vec<u32> = Vec.with_capacity(config.replica_count.to_u64())
+    for i in 0u32..config.replica_count { group.push(i) }
+    Replica.from_snapshot_and_wal_group(config, group, snap_opt, entries, corrupt_ops, nonce)
+}
+
+/// Restores a replica with an explicit physical-node replica group `group`.
+pub fn Replica.from_snapshot_and_wal_group(
+    config: Config,
+    group: Vec<u32>,
+    snap_opt: Option<Snapshot>,
+    entries: Vec<LogEntry>,
+    corrupt_ops: Vec<u64>,
+    nonce: u64,
+) -> Replica {
+    let r = Replica.with_group(config, group)
     match snap_opt {
         .Some(snap) => {
             if snap.verify() {
@@ -436,14 +504,33 @@ pub fn Replica.from_snapshot_and_wal(
             if cop > r.op_num { r.op_num = cop }
         }
     }
-    if config.replica_count > 1u32 {
+    if r.group.len() > 1u64 && r.is_member() {
         r.status = .Recovering
         r.rec_nonce = if nonce == 0u64 { 1u64 } else { nonce }
-    } else {
+    } else if r.is_member() {
         r.commit_num = r.op_num
         let _ = r.apply_committed()
     }
     r
+}
+
+/// Captures a BLAKE3-128 verified snapshot at `last_applied` without modifying local log slots,
+/// used for whole-shard online replica migration.
+pub fn Replica.export_migration_snapshot(this: Replica) -> Snapshot {
+    let kv_bytes = this.store.snapshot_bytes()
+    let digest = wire.blake3_128(kv_bytes)
+    let csum = match this.checksum_at(this.last_applied) {
+        .Some(h) => h
+        .None => this.snapshot_checksum
+    }
+    Snapshot {
+        shard_id: this.config.shard_id,
+        view: this.view,
+        last_included_op: this.last_applied,
+        last_included_checksum: csum,
+        state_digest: digest,
+        kv_bytes,
+    }
 }
 
 /// Captures a BLAKE3-128 verified snapshot at `last_applied` and compacts in-memory log slots.
@@ -511,12 +598,115 @@ pub fn Replica.log_entries_in_memory(this: Replica) -> u64 {
     this.slots.len()
 }
 
+pub fn Replica.group_has(this: Replica, node_id: u32) -> bool {
+    vec_has_u32(this.group, node_id)
+}
+
+pub fn Replica.is_member(this: Replica) -> bool {
+    this.group_has(this.config.replica_idx)
+}
+
+pub fn Replica.member_pos(this: Replica, node_id: u32) -> Option<u64> {
+    for i in 0u64..this.group.len() {
+        if this.group[i] == node_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Replica.group_primary_for_view(this: Replica, view: u64) -> u32 {
+    if this.group.is_empty() { return 0u32 }
+    let pos = (this.config.shard_id.to_u64() + view) % this.group.len()
+    this.group[pos]
+}
+
 pub fn Replica.is_primary(this: Replica) -> bool {
-    this.status == .Normal && this.config.primary_for_view(this.view) == this.config.replica_idx
+    this.status == .Normal && this.is_member() && this.group_primary_for_view(this.view) == this.config.replica_idx
 }
 
 pub fn Replica.primary_idx(this: Replica) -> u32 {
-    this.config.primary_for_view(this.view)
+    this.group_primary_for_view(this.view)
+}
+
+/// Starts an online whole-shard replica migration swapping `old_node` -> `new_node`.
+/// Captures a BLAKE3-verified snapshot, increments `config_epoch`, and broadcasts
+/// `Msg.ShardReconfig` to all surviving members, the joining `new_node`, and the departing `old_node`.
+pub fn Replica.start_shard_migration(
+    mut this: Replica,
+    old_node: u32,
+    new_node: u32,
+    now_ms: u64,
+) -> Result<Vec<Action>, str> {
+    if !this.is_primary() { return .Err("not_leader") }
+    if !this.pending_reconfig_done { return .Err("migration_in_progress") }
+    if old_node == new_node { return .Err("same_node") }
+    let .Some(old_pos) = this.member_pos(old_node) else { return .Err("old_node_not_in_group") }
+    if this.group_has(new_node) { return .Err("new_node_already_in_group") }
+
+    let snap = this.export_migration_snapshot()
+    let new_group: Vec<u32> = Vec.with_capacity(this.group.len())
+    for i in 0u64..this.group.len() {
+        if i == old_pos {
+            new_group.push(new_node)
+        } else {
+            new_group.push(this.group[i])
+        }
+    }
+    let next_epoch = this.config_epoch + 1u64
+    this.config_epoch = next_epoch
+    this.group = new_group.clone()
+    this.config.replica_count = new_group.len().to_u32()
+    this.peer_ack_ms = Vec.filled(new_group.len(), 0u64)
+    this.pending_reconfig_epoch = next_epoch
+    this.pending_reconfig_old = old_node
+    this.pending_reconfig_new = new_node
+    this.pending_reconfig_op = snap.last_included_op
+    this.pending_reconfig_done = false
+    this.pending_reconfig_acks = if vec_has_u32(new_group, this.config.replica_idx) {
+        [this.config.replica_idx]
+    } else {
+        []
+    }
+    this.last_heartbeat_ms = now_ms
+
+    let actions: Vec<Action> = []
+    let targets: Vec<u32> = []
+    for i in 0u64..new_group.len() {
+        let peer = new_group[i]
+        if peer != this.config.replica_idx && !vec_has_u32(targets, peer) {
+            targets.push(peer)
+        }
+    }
+    if old_node != this.config.replica_idx && !vec_has_u32(targets, old_node) {
+        targets.push(old_node)
+    }
+    for ti in 0u64..targets.len() {
+        actions.push(.Send {
+            to: targets[ti],
+            msg: .ShardReconfig {
+                shard_id: this.config.shard_id,
+                epoch: next_epoch,
+                view: this.view,
+                from: this.config.replica_idx,
+                old_node,
+                new_node,
+                new_group: new_group.clone(),
+                snapshot: snap.clone_snap(),
+            },
+        })
+    }
+    if new_group.len() == 1u64 && this.config.replica_idx == new_node {
+        this.pending_reconfig_done = true
+        this.migrations_completed = this.migrations_completed + 1u64
+        actions.push(.MigrationComplete {
+            shard_id: this.config.shard_id,
+            epoch: next_epoch,
+            old_node,
+            new_node,
+            new_group,
+            snapshot_op: snap.last_included_op,
+        })
+    }
+    .Ok(actions)
 }
 
 /// Returns whether this replica has any missing or storage-corrupted log slot `(snapshot_op, target_op]`.
@@ -574,13 +764,13 @@ pub fn Replica.mark_corrupt(mut this: Replica, op: u64) -> Vec<Action> {
 /// Returns true if this primary holds a valid quorum read lease at `now_ms`.
 pub fn Replica.has_valid_read_lease(this: Replica, now_ms: u64) -> bool {
     if !this.is_primary() { return false }
-    if this.config.replica_count == 1u32 { return true }
+    if this.group.len() <= 1u64 { return true }
     if this.commit_num != this.op_num { return false }
     if this.has_corrupt_or_gap(this.commit_num) { return false }
     let fresh = 1u64 // this
-    for i in 0u32..this.config.replica_count {
-        if i != this.config.replica_idx {
-            let last = this.peer_ack_ms[i.to_u64()]
+    for gi in 0u64..this.group.len() {
+        if this.group[gi] != this.config.replica_idx {
+            let last = if gi < this.peer_ack_ms.len() { this.peer_ack_ms[gi] } else { 0u64 }
             if last > 0u64 && now_ms >= last && (now_ms - last) < this.config.lease_ms {
                 fresh = fresh + 1u64
             }
@@ -719,7 +909,8 @@ pub fn Replica.on_client_request(mut this: Replica, req: ClientRequest, now_ms: 
         checksum: entry.checksum,
         acks: [this.config.replica_idx],
     })
-    for peer in 0u32..this.config.replica_count {
+    for gi in 0u64..this.group.len() {
+        let peer = this.group[gi]
         if peer != this.config.replica_idx {
             actions.push(.Send {
                 to: peer,
@@ -739,7 +930,30 @@ pub fn Replica.on_client_request(mut this: Replica, req: ClientRequest, now_ms: 
 /// Advances the replica's logical clock to `now_ms`.
 pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
     let actions: Vec<Action> = []
-    if this.config.replica_count <= 1u32 {
+    // Retransmit an in-flight shard migration even if this node is stepping down as primary!
+    if !this.pending_reconfig_done && now_ms >= this.last_heartbeat_ms + this.config.heartbeat_ms {
+        this.last_heartbeat_ms = now_ms
+        let snap = this.export_migration_snapshot()
+        for gi in 0u64..this.group.len() {
+            let peer = this.group[gi]
+            if peer != this.config.replica_idx && !vec_has_u32(this.pending_reconfig_acks, peer) {
+                actions.push(.Send {
+                    to: peer,
+                    msg: .ShardReconfig {
+                        shard_id: this.config.shard_id,
+                        epoch: this.pending_reconfig_epoch,
+                        view: this.view,
+                        from: this.config.replica_idx,
+                        old_node: this.pending_reconfig_old,
+                        new_node: this.pending_reconfig_new,
+                        new_group: this.group.clone(),
+                        snapshot: snap.clone_snap(),
+                    },
+                })
+            }
+        }
+    }
+    if !this.is_member() || this.group.len() <= 1u64 {
         return actions
     }
 
@@ -747,7 +961,8 @@ pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
     if this.status == .Recovering {
         if now_ms >= this.last_repair_ms + this.config.repair_interval_ms {
             this.last_repair_ms = now_ms
-            for peer in 0u32..this.config.replica_count {
+            for gi in 0u64..this.group.len() {
+                let peer = this.group[gi]
                 if peer != this.config.replica_idx {
                     actions.push(.Send {
                         to: peer,
@@ -780,7 +995,8 @@ pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
                 .Some(h) => h
                 .None => wire.HASH_ZERO
             }
-            for peer in 0u32..this.config.replica_count {
+            for gi in 0u64..this.group.len() {
+                let peer = this.group[gi]
                 if peer != this.config.replica_idx {
                     actions.push(.Send {
                         to: peer,
@@ -801,7 +1017,8 @@ pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
                 if pa.op > this.commit_num && pa.view == this.view {
                     match this.entry_at(pa.op) {
                         .Some(ent) => {
-                            for peer in 0u32..this.config.replica_count {
+                            for gi in 0u64..this.group.len() {
+                                let peer = this.group[gi]
                                 if peer != this.config.replica_idx && !vec_has_u32(pa.acks, peer) {
                                     actions.push(.Send {
                                         to: peer,
@@ -831,7 +1048,7 @@ pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
     } else if this.status == .ViewChange && now_ms >= this.last_heartbeat_ms + this.config.heartbeat_ms {
         this.last_heartbeat_ms = now_ms
         if this.sent_dvc_for_view == this.view {
-            let new_primary = this.config.primary_for_view(this.view)
+            let new_primary = this.group_primary_for_view(this.view)
             if new_primary != this.config.replica_idx {
                 actions.push(.Send {
                     to: new_primary,
@@ -847,7 +1064,8 @@ pub fn Replica.tick(mut this: Replica, now_ms: u64) -> Vec<Action> {
                 })
             }
         } else {
-            for peer in 0u32..this.config.replica_count {
+            for gi in 0u64..this.group.len() {
+                let peer = this.group[gi]
                 if peer != this.config.replica_idx {
                     actions.push(.Send {
                         to: peer,
@@ -880,15 +1098,104 @@ priv fn msg_sender_and_view(msg: Msg) -> (u32, Option<u64>) {
         .RecoveryResponse { from, view, .. } => (from, .Some(view))
         .InstallSnapshot { from, view, .. } => (from, .Some(view))
         .InstallSnapshotOk { from, view, .. } => (from, .Some(view))
+        .ShardReconfig { from, view, .. } => (from, .Some(view))
+        .ShardReconfigOk { from, .. } => (from, .None)
     }
 }
 
 /// Processes an inbound VSR protocol message at `now_ms`.
 pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Action> {
     let actions: Vec<Action> = []
-    // Security guard: reject spoofed replica IDs and extreme view-jump DoS attempts.
+    // Handle whole-shard replica migration messages before group-membership filtering
+    // (because joining target nodes are not yet in `this.group`).
+    match msg {
+        .ShardReconfig { shard_id, epoch, view, from, old_node, new_node, new_group, snapshot } => {
+            if shard_id != this.config.shard_id || new_group.is_empty() || from == this.config.replica_idx {
+                return actions
+            }
+            if epoch == this.config_epoch {
+                // Idempotent ack for retransmitted ShardReconfig.
+                actions.push(.Send {
+                    to: from,
+                    msg: .ShardReconfigOk { shard_id, epoch, from: this.config.replica_idx },
+                })
+                return actions
+            }
+            if epoch < this.config_epoch { return actions }
+            let authorized = this.group_has(from) || this.config.replica_idx == new_node
+            if !authorized || !snapshot.verify() { return actions }
+            if this.config.replica_idx == new_node {
+                let kv_res: Option<KvStore> = try { .Some(KvStore.restore_snapshot(snapshot.kv_bytes)?) } catch {
+                    wire.Error.Truncated => .None
+                    wire.Error.BadMagic => .None
+                    wire.Error.ChecksumMismatch => .None
+                    wire.Error.PayloadTooLarge => .None
+                    wire.Error.InvalidTag => .None
+                    wire.Error.InvalidUtf8 => .None
+                }
+                let .Some(kv) = kv_res else { return actions }
+                this.store = kv
+                this.snapshot_op = snapshot.last_included_op
+                this.snapshot_checksum = snapshot.last_included_checksum
+                this.last_applied = snapshot.last_included_op
+                this.commit_num = snapshot.last_included_op
+                this.op_num = snapshot.last_included_op
+                this.slots = []
+                this.snapshots_installed = this.snapshots_installed + 1u64
+                actions.push(.PersistSnapshot { snapshot: snapshot.clone_snap() })
+            }
+            let _ = old_node
+            this.config_epoch = epoch
+            this.group = new_group.clone()
+            this.config.replica_count = new_group.len().to_u32()
+            this.peer_ack_ms = Vec.filled(new_group.len(), 0u64)
+            this.view = view
+            this.normal_view = view
+            this.status = .Normal
+            this.last_primary_ms = now_ms
+            this.pending_acks = []
+            this.svc_votes = []
+            this.dvc_records = []
+            this.migrations_completed = this.migrations_completed + 1u64
+            actions.push(.Send {
+                to: from,
+                msg: .ShardReconfigOk { shard_id, epoch, from: this.config.replica_idx },
+            })
+            return actions
+        }
+        .ShardReconfigOk { shard_id, epoch, from } => {
+            if shard_id != this.config.shard_id || this.pending_reconfig_done || epoch != this.pending_reconfig_epoch {
+                return actions
+            }
+            if !this.group_has(from) { return actions }
+            if !vec_has_u32(this.pending_reconfig_acks, from) {
+                this.pending_reconfig_acks.push(from)
+            }
+            match this.member_pos(from) {
+                .Some(pos) => this.peer_ack_ms[pos] = now_ms
+                .None => {}
+            }
+            if this.pending_reconfig_acks.len() >= this.config.quorum() && vec_has_u32(this.pending_reconfig_acks, this.pending_reconfig_new) {
+                this.pending_reconfig_done = true
+                this.migrations_completed = this.migrations_completed + 1u64
+                actions.push(.MigrationComplete {
+                    shard_id,
+                    epoch,
+                    old_node: this.pending_reconfig_old,
+                    new_node: this.pending_reconfig_new,
+                    new_group: this.group.clone(),
+                    snapshot_op: this.pending_reconfig_op,
+                })
+            }
+            return actions
+        }
+        _ => {}
+    }
+
+    if !this.is_member() { return actions }
+    // Security guard: reject spoofed replica IDs outside shard group and extreme view-jump DoS attempts.
     let (sender_id, msg_view_opt) = msg_sender_and_view(msg)
-    if sender_id >= this.config.replica_count { return actions }
+    if !this.group_has(sender_id) { return actions }
     match msg_view_opt {
         .Some(mv) => {
             if mv > this.view + MAX_VIEW_JUMP { return actions }
@@ -900,7 +1207,7 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
             if shard_id != this.config.shard_id { return actions }
             if this.status == .Recovering || view < this.view { return actions }
             if !entry.verify_checksum() { return actions }
-            if from != this.config.primary_for_view(view) { return actions }
+            if from != this.group_primary_for_view(view) { return actions }
 
             if view > this.view || this.status != .Normal {
                 this.adopt_view(view, now_ms)
@@ -951,8 +1258,9 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
         .PrepareOk { shard_id, view, op, checksum, from } => {
             if shard_id != this.config.shard_id { return actions }
             if !this.is_primary() || view != this.view { return actions }
-            if from < this.config.replica_count {
-                this.peer_ack_ms[from.to_u64()] = now_ms
+            match this.member_pos(from) {
+                .Some(pos) => this.peer_ack_ms[pos] = now_ms
+                .None => {}
             }
             let quorum = this.config.quorum()
             let new_commit = this.commit_num
@@ -974,7 +1282,8 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
                     .Some(h) => h
                     .None => wire.HASH_ZERO
                 }
-                for peer in 0u32..this.config.replica_count {
+                for gi in 0u64..this.group.len() {
+                    let peer = this.group[gi]
                     if peer != this.config.replica_idx {
                         actions.push(.Send {
                             to: peer,
@@ -995,7 +1304,7 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
         .Commit { shard_id, view, commit_num, op_num, commit_checksum, from } => {
             if shard_id != this.config.shard_id { return actions }
             if this.status == .Recovering || view < this.view { return actions }
-            if from != this.config.primary_for_view(view) { return actions }
+            if from != this.group_primary_for_view(view) { return actions }
 
             if view > this.view {
                 this.adopt_view(view, now_ms)
@@ -1039,8 +1348,11 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
 
         .HeartbeatOk { shard_id, view, from, .. } => {
             if shard_id != this.config.shard_id { return actions }
-            if this.is_primary() && view == this.view && from < this.config.replica_count {
-                this.peer_ack_ms[from.to_u64()] = now_ms
+            if this.is_primary() && view == this.view {
+                match this.member_pos(from) {
+                    .Some(pos) => this.peer_ack_ms[pos] = now_ms
+                    .None => {}
+                }
             }
         }
 
@@ -1056,7 +1368,7 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
                 }
                 if this.svc_votes.len() >= this.config.quorum() && this.sent_dvc_for_view < this.view {
                     this.sent_dvc_for_view = this.view
-                    let new_primary = this.config.primary_for_view(this.view)
+                    let new_primary = this.group_primary_for_view(this.view)
                     let log_entries = this.collect_intact_entries()
                     let dvc = Msg.DoViewChange {
                         shard_id: this.config.shard_id,
@@ -1080,7 +1392,7 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
         .DoViewChange { shard_id, view, old_view, op_num, commit_num, from, entries } => {
             if shard_id != this.config.shard_id { return actions }
             if this.status == .Recovering || view < this.view { return actions }
-            if this.config.primary_for_view(view) != this.config.replica_idx { return actions }
+            if this.group_primary_for_view(view) != this.config.replica_idx { return actions }
 
             if view > this.view {
                 this.start_view_change(view, now_ms, mut actions)
@@ -1132,8 +1444,8 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
                 this.last_heartbeat_ms = now_ms
                 this.pending_acks = []
                 // Reset peer leases until backups acknowledge the new view!
-                for i in 0u32..this.config.replica_count {
-                    this.peer_ack_ms[i.to_u64()] = 0u64
+                for gi in 0u64..this.peer_ack_ms.len() {
+                    this.peer_ack_ms[gi] = 0u64
                 }
 
                 // Re-create pending acks for uncommitted tail ops in new view.
@@ -1155,7 +1467,8 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
                 this.apply_committed_into(mut actions)
 
                 // Broadcast StartView to all backups.
-                for peer in 0u32..this.config.replica_count {
+                for gi in 0u64..this.group.len() {
+                    let peer = this.group[gi]
                     if peer != this.config.replica_idx {
                         actions.push(.Send {
                             to: peer,
@@ -1176,7 +1489,7 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
         .StartView { shard_id, view, op_num, commit_num, from, entries } => {
             if shard_id != this.config.shard_id { return actions }
             if this.status == .Recovering || view < this.view { return actions }
-            if from != this.config.primary_for_view(view) { return actions }
+            if from != this.group_primary_for_view(view) { return actions }
 
             this.adopt_view(view, now_ms)
             this.install_log_from_entries(op_num, entries, mut actions)
@@ -1381,7 +1694,7 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
         .InstallSnapshot { shard_id, view, from, snapshot } => {
             if shard_id != this.config.shard_id { return actions }
             if view < this.view { return actions }
-            if from != this.config.primary_for_view(view) { return actions }
+            if from != this.group_primary_for_view(view) { return actions }
             if this.install_snapshot(snapshot.clone_snap()) {
                 if this.status != .Recovering {
                     if view > this.view { this.adopt_view(view, now_ms) }
@@ -1402,10 +1715,16 @@ pub fn Replica.on_message(mut this: Replica, msg: Msg, now_ms: u64) -> Vec<Actio
 
         .InstallSnapshotOk { shard_id, view, from, .. } => {
             if shard_id != this.config.shard_id { return actions }
-            if this.is_primary() && view == this.view && from < this.config.replica_count {
-                this.peer_ack_ms[from.to_u64()] = now_ms
+            if this.is_primary() && view == this.view {
+                match this.member_pos(from) {
+                    .Some(pos) => this.peer_ack_ms[pos] = now_ms
+                    .None => {}
+                }
             }
         }
+
+        .ShardReconfig { .. } => {}
+        .ShardReconfigOk { .. } => {}
     }
     actions
 }
@@ -1517,6 +1836,26 @@ pub fn encode_msg(msg: Msg) -> Vec<u8> {
             w.put_u64_le(op)
             w.put_u32_le(from)
         }
+        .ShardReconfig { shard_id, epoch, view, from, old_node, new_node, new_group, snapshot } => {
+            w.put_u8(14u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(epoch)
+            w.put_u64_le(view)
+            w.put_u32_le(from)
+            w.put_u32_le(old_node)
+            w.put_u32_le(new_node)
+            w.put_u32_le(new_group.len().to_u32())
+            for gi in 0u64..new_group.len() {
+                w.put_u32_le(new_group[gi])
+            }
+            encode_snapshot(mut w, snapshot)
+        }
+        .ShardReconfigOk { shard_id, epoch, from } => {
+            w.put_u8(15u8)
+            w.put_u32_le(shard_id)
+            w.put_u64_le(epoch)
+            w.put_u32_le(from)
+        }
     }
     w.into_bytes()
 }
@@ -1615,6 +1954,26 @@ pub fn decode_msg(data: [u8]) -> Msg fails { wire.Error } {
         let op = r.read_u64_le()?
         let from = r.read_u32_le()?
         .InstallSnapshotOk { shard_id, view, op, from }
+    } else if tag == 14u8 {
+        let shard_id = r.read_u32_le()?
+        let epoch = r.read_u64_le()?
+        let view = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        let old_node = r.read_u32_le()?
+        let new_node = r.read_u32_le()?
+        let glen = r.read_u32_le()?.to_u64()
+        if glen == 0u64 || glen > 256u64 { fail wire.Error.PayloadTooLarge }
+        let new_group: Vec<u32> = Vec.with_capacity(glen)
+        for _ in 0u64..glen {
+            new_group.push(r.read_u32_le()?)
+        }
+        let snapshot = decode_snapshot(mut r)?
+        .ShardReconfig { shard_id, epoch, view, from, old_node, new_node, new_group, snapshot }
+    } else if tag == 15u8 {
+        let shard_id = r.read_u32_le()?
+        let epoch = r.read_u64_le()?
+        let from = r.read_u32_le()?
+        .ShardReconfigOk { shard_id, epoch, from }
     } else {
         fail wire.Error.InvalidTag
     }
@@ -1653,8 +2012,8 @@ priv fn Replica.adopt_view(mut this: Replica, new_view: u64, now_ms: u64) {
     this.svc_votes = []
     this.dvc_records = []
     this.pending_acks = []
-    for i in 0u32..this.config.replica_count {
-        this.peer_ack_ms[i.to_u64()] = 0u64
+    for gi in 0u64..this.peer_ack_ms.len() {
+        this.peer_ack_ms[gi] = 0u64
     }
 }
 
@@ -1665,7 +2024,8 @@ priv fn Replica.start_view_change(mut this: Replica, new_view: u64, now_ms: u64,
     this.svc_votes = [this.config.replica_idx]
     this.dvc_records = []
     this.pending_acks = []
-    for peer in 0u32..this.config.replica_count {
+    for gi in 0u64..this.group.len() {
+        let peer = this.group[gi]
         if peer != this.config.replica_idx {
             actions.push(.Send {
                 to: peer,
@@ -1773,7 +2133,8 @@ priv fn Replica.request_repairs(this: Replica, mut actions: Vec<Action>) {
             }
         }
         if broken {
-            for peer in 0u32..this.config.replica_count {
+            for gi in 0u64..this.group.len() {
+                let peer = this.group[gi]
                 if peer != this.config.replica_idx {
                     actions.push(.Send {
                         to: peer,

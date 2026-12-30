@@ -40,6 +40,8 @@ pub fn msg_shard_id(msg: vsr.Msg) -> u32 {
         .RecoveryResponse { shard_id, .. } => shard_id
         .InstallSnapshot { shard_id, .. } => shard_id
         .InstallSnapshotOk { shard_id, .. } => shard_id
+        .ShardReconfig { shard_id, .. } => shard_id
+        .ShardReconfigOk { shard_id, .. } => shard_id
     }
 }
 
@@ -58,12 +60,28 @@ pub struct Node {
 }
 
 pub fn Node.new(replica_idx: u32, replica_count: u32, num_shards: u32) -> Node {
+    Node.new_with_rf(replica_idx, replica_count, replica_count, num_shards)
+}
+
+/// Creates a Multi-VSR host across `total_nodes` physical nodes where each virtual shard
+/// is replicated onto `replication_factor` deterministic peers (`(sid + k) % total_nodes`).
+pub fn Node.new_with_rf(replica_idx: u32, total_nodes: u32, replication_factor: u32, num_shards: u32) -> Node {
     let s = if num_shards == 0u32 { 1u32 } else { num_shards }
+    let n = if total_nodes == 0u32 { 1u32 } else { total_nodes }
+    let rf = if replication_factor == 0u32 || replication_factor > n { n } else { replication_factor }
     let shards: Vec<vsr.Replica> = Vec.with_capacity(s.to_u64())
     for sid in 0u32..s {
-        shards.push(vsr.Replica.new(vsr.Config.default(sid, replica_idx, replica_count)))
+        let group: Vec<u32> = Vec.with_capacity(rf.to_u64())
+        if rf == n {
+            for k in 0u32..n { group.push(k) }
+        } else {
+            for k in 0u32..rf {
+                group.push(((sid.to_u64() + k.to_u64()) % n.to_u64()).to_u32())
+            }
+        }
+        shards.push(vsr.Replica.with_group(vsr.Config.default(sid, replica_idx, rf), group))
     }
-    Node { replica_idx, replica_count, num_shards: s, shards }
+    Node { replica_idx, replica_count: n, num_shards: s, shards }
 }
 
 /// Routes a client request directly to its owning virtual shard.
@@ -112,10 +130,11 @@ pub fn Node.primary_for_key(this: Node, key: str) -> u32 {
     this.shards[sid.to_u64()].primary_idx()
 }
 
-/// Lists matching prefix entries across ALL shards (sorted by key) for S3 `ListObjectsV2` support.
+/// Lists matching prefix entries across ALL member shards (sorted by key) for S3 `ListObjectsV2` support.
 pub fn Node.list_prefix_all(this: Node, prefix: str, limit: u64) -> Vec<vsr.KvPair> {
     let merged: Vec<vsr.KvPair> = []
     for sid in 0u64..this.shards.len() {
+        if !this.shards[sid].is_member() { continue }
         let part = this.shards[sid].store.list_prefix(prefix, 0u64)
         for i in 0u64..part.len() {
             merged.push(part[i].clone())

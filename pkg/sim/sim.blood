@@ -444,6 +444,7 @@ priv fn Cluster.process_actions(mut this: Cluster, from: u32, actions: Vec<vsr.A
             .ReplyClient { reply } => {
                 this.replies.push(reply.clone())
             }
+            .MigrationComplete { .. } => {}
             .Send { to, msg } => {
                 this.messages_sent = this.messages_sent + 1u64
                 if to >= this.n { continue }

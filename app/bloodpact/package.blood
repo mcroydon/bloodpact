@@ -1,7 +1,7 @@
 /// `bloodpact` CLI, cluster node daemon (`bloodpact node`), and live cluster TUI (`bloodpact --top`).
 Package {
     name: "bloodpact"
-    version: "0.3.0"
+    version: "0.3.1"
     src: "."
     entry: "bloodpact.main"
     ffi: .Some { value: Ffi {} }

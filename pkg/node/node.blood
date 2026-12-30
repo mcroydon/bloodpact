@@ -45,6 +45,7 @@ pub struct Config {
     pub snapshot_threshold: u64
     pub peers: Vec<PeerEndpoint>
     pub peer_tls: Option<PeerTlsConfig> = .None
+    pub replication_factor: u32 = 0u32
 }
 
 pub struct RunError {
@@ -67,6 +68,15 @@ priv struct PendingHttp {
     slot_idx: u64
     client_id: u64
     request_num: u64
+    started_ms: u64
+    keep_alive: bool
+}
+
+@derive(Copy)
+priv struct PendingMigration {
+    slot_idx: u64
+    shard_id: u32
+    epoch: u64
     started_ms: u64
     keep_alive: bool
 }
@@ -329,12 +339,22 @@ priv fn reopen_wal_fd(mut shard_wal_fds: Vec<i32>, data_dir: str, shard_id: u32)
     }
 }
 
+priv fn format_u32_array(xs: Vec<u32>) -> str {
+    let s = "["
+    for i in 0u64..xs.len() {
+        if i > 0u64 { s = "${s}," }
+        s = "${s}${xs[i]}"
+    }
+    "${s}]"
+}
+
 priv fn process_vsr_actions(
     actions: Vec<multivsr.ShardAction>,
     mut peer_tx: Vec<PeerTx>,
     mut mesh_tls: PeerMeshTls,
     mut http_slots: Vec<ConnSlot>,
     mut pending: Vec<PendingHttp>,
+    mut pending_migs: Vec<PendingMigration>,
     mut shard_wal_fds: Vec<i32>,
     mut poll: std.sys.Poller,
     config: Config,
@@ -394,6 +414,37 @@ priv fn process_vsr_actions(
                         if slot_idx < http_slots.len() && http_slots[slot_idx].alive {
                             let (status, body) = format_reply_json(reply, config.peers)
                             let sent = send_http_json(http_slots[slot_idx].raw_fd, status, body, ka)
+                            if !sent || !ka {
+                                close_conn_slot(mut http_slots, mut poll, slot_idx)
+                            } else {
+                                http_slots[slot_idx].last_active_ms = now_ms
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .MigrationComplete { shard_id, epoch, old_node, new_node, new_group, snapshot_op } => {
+                let matched_idx: Option<u64> = for mi in 0u64..pending_migs.len() {
+                    if pending_migs[mi].shard_id == shard_id && pending_migs[mi].epoch == epoch {
+                        break .Some(mi)
+                    }
+                } else {
+                    .None
+                }
+                match matched_idx {
+                    .Some(mi) => {
+                        let slot_idx = pending_migs[mi].slot_idx
+                        let ka = pending_migs[mi].keep_alive
+                        let next_m: Vec<PendingMigration> = []
+                        for k in 0u64..pending_migs.len() {
+                            if k != mi { next_m.push(pending_migs[k]) }
+                        }
+                        pending_migs = next_m
+                        if slot_idx < http_slots.len() && http_slots[slot_idx].alive {
+                            let gstr = format_u32_array(new_group)
+                            let body = "{\"ok\":true,\"shard\":${shard_id},\"epoch\":${epoch},\"old_node\":${old_node},\"new_node\":${new_node},\"new_group\":${gstr},\"snapshot_op\":${snapshot_op}}\n"
+                            let sent = send_http_json(http_slots[slot_idx].raw_fd, "200 OK", body, ka)
                             if !sent || !ka {
                                 close_conn_slot(mut http_slots, mut poll, slot_idx)
                             } else {
@@ -504,6 +555,20 @@ priv fn url_decode(s: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
+priv fn build_shards_json(config: Config, mvsr: multivsr.Node) -> str {
+    let j = "{\"ok\":true,\"node_id\":${config.node_id},\"shards\":["
+    for sid in 0u64..mvsr.shards.len() {
+        if sid > 0u64 { j = "${j}," }
+        let sh = mvsr.shards[sid]
+        let gstr = format_u32_array(sh.group)
+        let dig = sh.store.digest().to_hex()
+        let is_mem = if sh.is_member() { "true" } else { "false" }
+        let is_pri = if sh.is_primary() { "true" } else { "false" }
+        j = "${j}{\"shard\":${sid},\"epoch\":${sh.config_epoch},\"primary\":${sh.primary_idx()},\"is_primary\":${is_pri},\"is_member\":${is_mem},\"group\":${gstr},\"view\":${sh.view},\"op\":${sh.op_num},\"commit\":${sh.commit_num},\"snapshot_op\":${sh.snapshot_op},\"migrations\":${sh.migrations_completed},\"digest\":\"${dig}\"}"
+    }
+    "${j}]}\n"
+}
+
 priv fn build_health_json(config: Config, mvsr: multivsr.Node, sw: swim.Node) -> str {
     let s0 = mvsr.shards[0]
     let st_str = match s0.status {
@@ -533,10 +598,15 @@ pub fn run(config: Config) -> u8 needs {
     }
 
     let replica_count = if config.peers.is_empty() { 1u32 } else { config.peers.len().to_u32() }
+    let rf = if config.replication_factor == 0u32 || config.replication_factor > replica_count {
+        replica_count
+    } else {
+        config.replication_factor
+    }
     let num_shards = if config.num_shards == 0u32 { 1u32 } else { config.num_shards }
 
     // 1. Initialize Multi-VSR shards, restoring from Snapshot + WAL (with PAR corrupt_ops!) if present.
-    let mvsr = multivsr.Node.new(config.node_id, replica_count, num_shards)
+    let mvsr = multivsr.Node.new_with_rf(config.node_id, replica_count, rf, num_shards)
     let shard_wal_fds: Vec<i32> = Vec.with_capacity(num_shards.to_u64())
     for _ in 0u32..num_shards { shard_wal_fds.push(-1i32) }
     let startup_nonce = rand_u64() | 1u64
@@ -549,8 +619,10 @@ pub fn run(config: Config) -> u8 needs {
                 std.sys.IoError { .. } => wal.LoadResult { entries: [], corrupt_ops: [], truncated_tail_bytes: 0u64 }
             }
             if snap_opt.is_some() || !loaded.entries.is_empty() || !loaded.corrupt_ops.is_empty() {
-                mvsr.shards[sid.to_u64()] = vsr.Replica.from_snapshot_and_wal(
-                    vsr.Config.default(sid, config.node_id, replica_count),
+                let grp = mvsr.shards[sid.to_u64()].group.clone()
+                mvsr.shards[sid.to_u64()] = vsr.Replica.from_snapshot_and_wal_group(
+                    vsr.Config.default(sid, config.node_id, grp.len().to_u32()),
+                    grp,
                     snap_opt,
                     loaded.entries,
                     loaded.corrupt_ops,
@@ -617,6 +689,7 @@ pub fn run(config: Config) -> u8 needs {
     defer { peer_mesh_tls_close(move mesh_tls) }
     let otel_rt = otel_from_env(config.node_id)
     let pending: Vec<PendingHttp> = []
+    let pending_migs: Vec<PendingMigration> = []
     let next_local_cid = 1_000_000u64 + (config.node_id.to_u64() * 100_000u64)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(128u64)
 
@@ -794,7 +867,7 @@ pub fn run(config: Config) -> u8 needs {
                                         match vm_opt {
                                             .Some(vm) => {
                                                 let acts = mvsr.on_message(vm, now_ms)
-                                                process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+                                                process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                                             }
                                             .None => {}
                                         }
@@ -935,7 +1008,7 @@ pub fn run(config: Config) -> u8 needs {
                                 for ai in 0u64..raw_acts.len() {
                                     sacts.push(multivsr.ShardAction { shard_id: sid, action: raw_acts[ai].clone() })
                                 }
-                                process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+                                process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                             }
                             let sent = send_http_json(http_slots[si].raw_fd, "200 OK", "{\"ok\":true,\"corrupted_op\":${cop}}\n", keep_alive)
                             if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
@@ -960,6 +1033,86 @@ pub fn run(config: Config) -> u8 needs {
                             }
                             let sent = send_http_json(http_slots[si].raw_fd, "200 OK", "{\"ok\":true,\"compacted_shards\":${compacted}}\n", keep_alive)
                             if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            continue
+                        } else if path == "/v1/shards" && method == "GET" {
+                            let sjson = build_shards_json(config, mvsr)
+                            let sent = send_http_json(http_slots[si].raw_fd, "200 OK", sjson, keep_alive)
+                            if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            continue
+                        } else if path.starts_with("/v1/shards/") && path.ends_with("/migrate") && method == "POST" {
+                            let parts_p = path.split("/")
+                            // ["", "v1", "shards", "<sid>", "migrate"]
+                            let sid_opt: Option<u32> = if parts_p.len() == 5u64 {
+                                try { .Some(std.num.parse_u64(parts_p[3])?.to_u32()) } catch {
+                                    std.Malformed { .. } => .None
+                                    std.Overflow { .. } => .None
+                                }
+                            } else {
+                                .None
+                            }
+                            let from_opt: Option<u32> = match query_param(query, "from") {
+                                .Some(fs) => try { .Some(std.num.parse_u64(fs)?.to_u32()) } catch {
+                                    std.Malformed { .. } => .None
+                                    std.Overflow { .. } => .None
+                                }
+                                .None => .None
+                            }
+                            let to_opt: Option<u32> = match query_param(query, "to") {
+                                .Some(ts) => try { .Some(std.num.parse_u64(ts)?.to_u32()) } catch {
+                                    std.Malformed { .. } => .None
+                                    std.Overflow { .. } => .None
+                                }
+                                .None => .None
+                            }
+                            let .Some(sid) = sid_opt else {
+                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid_shard_id\"}\n", keep_alive)
+                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                continue
+                            }
+                            let .Some(old_id) = from_opt else {
+                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"missing_from\"}\n", keep_alive)
+                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                continue
+                            }
+                            let .Some(new_id) = to_opt else {
+                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"missing_to\"}\n", keep_alive)
+                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                continue
+                            }
+                            if sid >= mvsr.num_shards || new_id.to_u64() >= config.peers.len() {
+                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"shard_or_peer_out_of_range\"}\n", keep_alive)
+                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                continue
+                            }
+                            match mvsr.shards[sid.to_u64()].start_shard_migration(old_id, new_id, now_ms) {
+                                .Ok(raw_acts) => {
+                                    let target_epoch = mvsr.shards[sid.to_u64()].config_epoch
+                                    pending_migs.push(PendingMigration {
+                                        slot_idx: si,
+                                        shard_id: sid,
+                                        epoch: target_epoch,
+                                        started_ms: now_ms,
+                                        keep_alive,
+                                    })
+                                    let sacts: Vec<multivsr.ShardAction> = []
+                                    for ai in 0u64..raw_acts.len() {
+                                        sacts.push(multivsr.ShardAction { shard_id: sid, action: raw_acts[ai].clone() })
+                                    }
+                                    process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+                                    if !http_slots[si].alive { break }
+                                }
+                                .Err(reason) => {
+                                    if reason == "not_leader" {
+                                        let lh = mvsr.shards[sid.to_u64()].primary_idx()
+                                        let lhttp = if lh.to_u64() < config.peers.len() { config.peers[lh.to_u64()].http_addr.clone() } else { "" }
+                                        let sent = send_http_json(http_slots[si].raw_fd, "409 Conflict", "{\"ok\":false,\"error\":\"not_leader\",\"leader\":${lh},\"leader_http\":\"${json_escape(lhttp)}\"}\n", keep_alive)
+                                        if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                    } else {
+                                        let sent = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"${json_escape(reason)}\"}\n", keep_alive)
+                                        if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                    }
+                                }
+                            }
                             continue
                         } else if path.starts_with("/v1/kv/") || path.starts_with("/v1/cas/") {
                             let pb = std.bytes.of_str(path)
@@ -1006,7 +1159,7 @@ pub fn run(config: Config) -> u8 needs {
                                         request_num: rnum,
                                         cmd: c,
                                     }, now_ms)
-                                    process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+                                    process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                                     // If request completed synchronously (e.g. lease GET / 1-node), keep draining!
                                     if !http_slots[si].alive { break }
                                 }
@@ -1036,7 +1189,7 @@ pub fn run(config: Config) -> u8 needs {
             send_peer_frame(mut peer_tx, mut mesh_tls, config.peers, config.cluster_token, sw_out[oi].to, TAG_SWIM, enc, now_ms)
         }
         let vsr_acts = mvsr.tick(now_ms)
-        process_vsr_actions(vsr_acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut shard_wal_fds, mut poll, config, now_ms)
+        process_vsr_actions(vsr_acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
         otel_flush(mut otel_rt, now_ms, false)
 
         // 2b. Automatic periodic log compaction when uncompacted applied ops reach `snapshot_threshold`.
@@ -1075,6 +1228,20 @@ pub fn run(config: Config) -> u8 needs {
             }
         }
         pending = still_pending
+
+        let still_migs: Vec<PendingMigration> = []
+        for mi in 0u64..pending_migs.len() {
+            let pm = pending_migs[mi]
+            if now_ms >= pm.started_ms + CLIENT_TIMEOUT_MS {
+                if pm.slot_idx < http_slots.len() && http_slots[pm.slot_idx].alive {
+                    let _ = send_http_json(http_slots[pm.slot_idx].raw_fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"migration_timeout\"}\n", false)
+                    close_conn_slot(mut http_slots, mut poll, pm.slot_idx)
+                }
+            } else {
+                still_migs.push(pm)
+            }
+        }
+        pending_migs = still_migs
 
         // 4. Slowloris header timeout & keep-alive idle connection sweep.
         for si in 0u64..MAX_HTTP_SLOTS {

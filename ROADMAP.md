@@ -16,12 +16,16 @@
 - [x] Live cluster TUI (`bloodpact --top`) showing per-shard views, primary leases, snapshot counters, SWIM LHM, and PAR repair counters
 - [x] `.toml` / `.yml` / `.json` node & cluster config loader (`pkg/config`)
 
-## v0.3.0 — Pure-Blood Peer mTLS 1.3 Mesh & OpenTelemetry Tracing ✅ (Current)
+## v0.3.0 — Pure-Blood Peer mTLS 1.3 Mesh & OpenTelemetry Tracing ✅
 - [x] **Mutual TLS 1.3 peer transport (`pkg/node/peer_mtls.blood`):** Pure-Blood `pkg/tls` + `MTLS1`/`AUTH1` CA-verified X.509 authentication across the SWIM/VSR mesh (`--peer-ca`/`--peer-cert`/`--peer-key`/`--peer-sni`)
 - [x] **OpenTelemetry OTLP/HTTP tracing (`pkg/node/otel.blood`):** W3C `traceparent` + OTLP/HTTP JSON span export on `/v1/kv/*` & `/v1/cas/*`
 - [x] **Live 3-node mTLS + rogue-CA rejection + OTEL CI probe (`tools/mtls_otel_probe.py`)**
 
+## v0.3.1 — Online Whole-Shard Migration, Pluggable StateMachine & mTLS Hardening ✅ (Current)
+- [x] **Pluggable `StateMachine` trait (`pkg/vsr/state.blood`):** Generic `StateMachine` trait (`apply_cmd`, `take_state_bytes`, `load_state_bytes`, `state_digest`) + `apply_replicated_log` implemented by `KvStore` so `b4`, `bloodkey`, and `bloodmist` can embed `pkg/vsr`/`pkg/multivsr` with custom commands
+- [x] **Whole-shard online migration protocol (`pkg/vsr`, `pkg/multivsr`, `pkg/node`):** Explicit per-shard physical replica groups (`--replication-factor`), BLAKE3-verified `ShardReconfig` snapshot transfer + atomic replica group swap (`GET /v1/shards`, `POST /v1/shards/<sid>/migrate?from=<old>&to=<new>`), surviving dead-node replacement and subsequent primary failover
+- [x] **Peer mTLS 1.3 symmetric-dial deadlock fix (`pkg/node/peer_mtls.blood`):** Non-blocking outbound mTLS 1.3 handshake with randomized 180–360 ms deadline jitter preventing simultaneous peer-startup deadlocks
+- [x] **Live 4-node RF=3 shard migration & failover probe (`tools/migration_probe.py`)**
+
 ## Next Priorities (v0.3.x Backlog)
-- [ ] Pluggable `StateMachine` trait so `b4`, `bloodkey`, and `bloodmist` can embed `pkg/vsr`/`pkg/multivsr` with custom commands
-- [ ] Whole-shard migration protocol (snapshot transfer + atomic 3-node group replica swap when scaling physical nodes up/down)
 - [ ] Multi-key `elle` transactional checker in Clojure Jepsen CI workflow

@@ -55,3 +55,6 @@ jobs:
 
       - name: Run live 3-node Peer mTLS 1.3 + OpenTelemetry OTLP/HTTP probe
         run: python3 tools/mtls_otel_probe.py ./target/bloodpact
+
+      - name: Run live 4-node RF=3 online whole-shard migration & failover probe
+        run: python3 tools/migration_probe.py ./target/bloodpact

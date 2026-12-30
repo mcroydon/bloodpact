@@ -64,7 +64,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     out_ln("bloodpact ${wire.BLOODPACT_VERSION} — SWIM+Lifeguard & Multi-VSR+PAR Distributed Consensus")
     out_ln("Usage:")
     out_ln("  bloodpact node [--config cluster.{toml,yml,json}] --id <N> --http <h:p> --peer <h:p>")
-    out_ln("                 [--peers 0=h:p,...] [--http-peers 0=h:p,...] [--data <dir>] [--shards <S>]")
+    out_ln("                 [--peers 0=h:p,...] [--http-peers 0=h:p,...] [--data <dir>] [--shards <S>] [--replication-factor <R>]")
     out_ln("                 [--cluster-token <tok>] [--snapshot-threshold <N>] [--enable-fault-injection] [--no-sync]")
     out_ln("                 [--peer-ca <pem> --peer-cert <pem> --peer-key <pem> [--peer-sni <host>]]")
     out_ln("  bloodpact --top [--target 127.0.0.1:8101]")
@@ -165,6 +165,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
     let peer_cert = ""
     let peer_key = ""
     let peer_sni = "localhost"
+    let replication_factor = 0u32
 
     let i = 1u64
     while i < args.len() {
@@ -200,6 +201,9 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
             i = i + 2u64
         } else if a == "--shards" && i + 1u64 < args.len() {
             num_shards = (try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 1u64, std.Overflow { .. } => 1u64 }).to_u32()
+            i = i + 2u64
+        } else if a == "--replication-factor" && i + 1u64 < args.len() {
+            replication_factor = (try { std.num.parse_u64(args[i + 1u64])? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }).to_u32()
             i = i + 2u64
         } else if a == "--cluster-token" && i + 1u64 < args.len() {
             cluster_token = args[i + 1u64].clone()
@@ -258,6 +262,7 @@ priv fn run_main(args: Vec<str>) -> u8 needs {
         snapshot_threshold,
         peers,
         peer_tls,
+        replication_factor,
     }
     try { node.run(cfg)? } catch {
         node.RunError { detail } => {
