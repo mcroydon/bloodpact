@@ -1,20 +1,22 @@
 /// `bloodpact` CLI, cluster node daemon (`bloodpact node`), and live cluster TUI (`bloodpact --top`).
 Package {
     name: "bloodpact"
-    version: "0.3.4"
+    version: "0.3.5"
     src: "."
     entry: "bloodpact.main"
     ffi: .Some { value: Ffi {} }
     deps: [
         Dep { name: "wire", caps: [] }
         Dep { name: "config", caps: [.Fs] }
-        Dep { name: "node", caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio] }
+        Dep { name: "node", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

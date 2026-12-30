@@ -66,6 +66,7 @@ priv fn ConnSlot.empty() -> ConnSlot {
 @derive(Copy)
 priv struct PendingHttp {
     slot_idx: u64
+    h2_stream_id: u32
     client_id: u64
     request_num: u64
     started_ms: u64
@@ -75,6 +76,7 @@ priv struct PendingHttp {
 @derive(Copy)
 priv struct PendingMigration {
     slot_idx: u64
+    h2_stream_id: u32
     shard_id: u32
     epoch: u64
     started_ms: u64
@@ -196,7 +198,7 @@ priv fn send_peer_frame(
     tag: u8,
     payload: [u8],
     now_ms: u64,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, tls.Tls } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
     let idx = to_id.to_u64()
     if idx >= peers.len() || idx >= peer_tx.len() { return }
     let tbytes = std.bytes.of_str(cluster_token)
@@ -375,13 +377,14 @@ priv fn process_vsr_actions(
     mut peer_tx: Vec<PeerTx>,
     mut mesh_tls: PeerMeshTls,
     mut http_slots: Vec<ConnSlot>,
+    mut http_h2: Vec<Option<http.H2Conn>>,
     mut pending: Vec<PendingHttp>,
     mut pending_migs: Vec<PendingMigration>,
     mut shard_wal_fds: Vec<i32>,
     mut poll: std.sys.Poller,
     config: Config,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto } {
     for i in 0u64..actions.len() {
         let sa = actions[i].clone()
         match sa.action {
@@ -426,6 +429,7 @@ priv fn process_vsr_actions(
                 match matched_idx {
                     .Some(pi) => {
                         let slot_idx = pending[pi].slot_idx
+                        let h2_sid = pending[pi].h2_stream_id
                         let ka = pending[pi].keep_alive
                         // Remove matched pending entry.
                         let next_p: Vec<PendingHttp> = []
@@ -435,9 +439,9 @@ priv fn process_vsr_actions(
                         pending = next_p
                         if slot_idx < http_slots.len() && http_slots[slot_idx].alive {
                             let (status, body) = format_reply_json(reply, config.peers)
-                            let sent = send_http_json(http_slots[slot_idx].raw_fd, status, body, ka)
-                            if !sent || !ka {
-                                close_conn_slot(mut http_slots, mut poll, slot_idx)
+                            let sent = send_client_json(http_slots, mut http_h2, slot_idx, h2_sid, status, body, ka)
+                            if !sent || (!ka && h2_sid == 0u32) {
+                                close_http_slot(mut http_slots, mut http_h2, mut poll, slot_idx)
                             } else {
                                 http_slots[slot_idx].last_active_ms = now_ms
                             }
@@ -457,6 +461,7 @@ priv fn process_vsr_actions(
                 match matched_idx {
                     .Some(mi) => {
                         let slot_idx = pending_migs[mi].slot_idx
+                        let h2_sid = pending_migs[mi].h2_stream_id
                         let ka = pending_migs[mi].keep_alive
                         let next_m: Vec<PendingMigration> = []
                         for k in 0u64..pending_migs.len() {
@@ -466,9 +471,9 @@ priv fn process_vsr_actions(
                         if slot_idx < http_slots.len() && http_slots[slot_idx].alive {
                             let gstr = format_u32_array(new_group)
                             let body = "{\"ok\":true,\"shard\":${shard_id},\"epoch\":${epoch},\"old_node\":${old_node},\"new_node\":${new_node},\"new_group\":${gstr},\"snapshot_op\":${snapshot_op}}\n"
-                            let sent = send_http_json(http_slots[slot_idx].raw_fd, "200 OK", body, ka)
-                            if !sent || !ka {
-                                close_conn_slot(mut http_slots, mut poll, slot_idx)
+                            let sent = send_client_json(http_slots, mut http_h2, slot_idx, h2_sid, "200 OK", body, ka)
+                            if !sent || (!ka && h2_sid == 0u32) {
+                                close_http_slot(mut http_slots, mut http_h2, mut poll, slot_idx)
                             } else {
                                 http_slots[slot_idx].last_active_ms = now_ms
                             }
@@ -674,7 +679,7 @@ priv fn build_health_json(config: Config, mvsr: multivsr.Node, sw: swim.Node) ->
 
 /// Runs a live `bloodpact` cluster node (HTTP/1.1 client API + framed TCP SWIM/VSR mesh + WAL).
 pub fn run(config: Config) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls, crypto.Crypto
 } fails { RunError } {
     if !config.data_dir.is_empty() {
         try { wal.ensure_dir(config.data_dir)? } catch {
@@ -761,7 +766,11 @@ pub fn run(config: Config) -> u8 needs {
     let _ = try { std.sys.Poll.register(mut poll, raw_peer_l, std.sys.Token { raw: TOKEN_PEER_LISTENER }, std.sys.Interest.of(.Readable))?; true } catch { std.sys.IoError { .. } => false }
 
     let http_slots: Vec<ConnSlot> = Vec.with_capacity(MAX_HTTP_SLOTS)
-    for _ in 0u64..MAX_HTTP_SLOTS { http_slots.push(ConnSlot.empty()) }
+    let http_h2: Vec<Option<http.H2Conn>> = Vec.with_capacity(MAX_HTTP_SLOTS)
+    for _ in 0u64..MAX_HTTP_SLOTS {
+        http_slots.push(ConnSlot.empty())
+        http_h2.push(.None)
+    }
     let peer_in_slots: Vec<ConnSlot> = Vec.with_capacity(MAX_PEER_IN_SLOTS)
     let peer_in_wire_rx: Vec<std.bytes.Bytes> = Vec.with_capacity(MAX_PEER_IN_SLOTS)
     for _ in 0u64..MAX_PEER_IN_SLOTS {
@@ -952,7 +961,7 @@ pub fn run(config: Config) -> u8 needs {
                                         match vm_opt {
                                             .Some(vm) => {
                                                 let acts = mvsr.on_message(vm, now_ms)
-                                                process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+                                                process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut http_h2, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                                             }
                                             .None => {}
                                         }
@@ -990,55 +999,109 @@ pub fn run(config: Config) -> u8 needs {
                     }
                     let _ = std.os.into_raw(move cf)
 
-                    // Drain as many complete HTTP/1.1 Keep-Alive requests as are buffered in rx!
+                    // Drain as many complete HTTP/1.1 or HTTP/2 (h2c) requests as are buffered in rx!
                     while http_slots[si].alive {
-                        let view = http_slots[si].rx.view_of()
-                        let .Some(hend) = find_header_end(view) else {
-                            if view.len() > MAX_HTTP_HEADER_BYTES {
-                                let _ = send_http_json(http_slots[si].raw_fd, "431 Request Header Fields Too Large", "{\"ok\":false,\"error\":\"headers_too_large\"}\n", false)
-                                close_conn_slot(mut http_slots, mut poll, si)
+                        // Auto-detect cleartext HTTP/2 prior-knowledge (`h2c`) preface on fresh connections.
+                        if http_h2[si] is .None {
+                            let pv = http_slots[si].rx.view_of()
+                            if h2_has_full_preface(pv) {
+                                match h2_open_server_conn(http_slots[si].raw_fd) {
+                                    .Some(hc) => { http_h2[si] = .Some(move hc) }
+                                    .None => { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
+                                }
+                            } else if h2_is_preface_prefix(pv) {
+                                break
                             }
-                            break
-                        }
-                        if hend > MAX_HTTP_HEADER_BYTES {
-                            let _ = send_http_json(http_slots[si].raw_fd, "431 Request Header Fields Too Large", "{\"ok\":false,\"error\":\"headers_too_large\"}\n", false)
-                            close_conn_slot(mut http_slots, mut poll, si)
-                            break
-                        }
-                        let head_str = std.text.from_utf8_lossy(view[0u64..hend])
-                        let clen = parse_header_u64(head_str, "content-length") ?? 0u64
-                        if clen > MAX_HTTP_BODY {
-                            let _ = send_http_json(http_slots[si].raw_fd, "413 Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}\n", false)
-                            close_conn_slot(mut http_slots, mut poll, si)
-                            break
-                        }
-                        if view.len() < hend + clen {
-                            break
                         }
 
-                        let body_bytes = wire.clone_bytes(view[hend..(hend + clen)])
-                        http_slots[si].rx.consume(hend + clen)
+                        let (method, target, head_str, body_bytes, keep_alive, h2_sid) = if http_h2[si] is .Some(_) {
+                            let rx_copy = std.bytes.Bytes.with_capacity(http_slots[si].rx.len())
+                            rx_copy.push_bytes(http_slots[si].rx.view_of())
+                            let src = rx_copy.view_of()
+                            let at = 0u64
+                            let out = std.bytes.Bytes.with_capacity(128u64)
+                            let taken = std.mem.replace(mut http_h2[si], .None)
+                            let .Some(hc) = move taken else { break }
+                            let ev_res: Result<Option<http.H2Event>, http.H2Error> = try {
+                                .Ok(hc.receive(src, mut at, mut out)?)
+                            } catch { e => .Err(e) }
+                            http_h2[si] = .Some(move hc)
+                            if at > 0u64 { http_slots[si].rx.consume(at) }
+                            if !out.is_empty() {
+                                let empty_b: [u8; 0] = []
+                                if !send_all(http_slots[si].raw_fd, out.view_of(), empty_b) {
+                                    close_http_slot(mut http_slots, mut http_h2, mut poll, si)
+                                    break
+                                }
+                            }
+                            match move ev_res {
+                                .Ok(.Some(.Message { stream, message })) => {
+                                    let (m, t, hs, bb) = h2_message_to_req_parts(move message)
+                                    (m, t, hs, bb, true, stream)
+                                }
+                                .Ok(.Some(.GoAway { .. })) => {
+                                    close_http_slot(mut http_slots, mut http_h2, mut poll, si)
+                                    break
+                                }
+                                .Ok(.Some(_)) => continue
+                                .Ok(.None) => break
+                                .Err(he) => {
+                                    if he.stream == 0u32 {
+                                        close_http_slot(mut http_slots, mut http_h2, mut poll, si)
+                                        break
+                                    }
+                                    continue
+                                }
+                            }
+                        } else {
+                            let view = http_slots[si].rx.view_of()
+                            let .Some(hend) = find_header_end(view) else {
+                                if view.len() > MAX_HTTP_HEADER_BYTES {
+                                    let _ = send_http_json(http_slots[si].raw_fd, "431 Request Header Fields Too Large", "{\"ok\":false,\"error\":\"headers_too_large\"}\n", false)
+                                    close_http_slot(mut http_slots, mut http_h2, mut poll, si)
+                                }
+                                break
+                            }
+                            if hend > MAX_HTTP_HEADER_BYTES {
+                                let _ = send_http_json(http_slots[si].raw_fd, "431 Request Header Fields Too Large", "{\"ok\":false,\"error\":\"headers_too_large\"}\n", false)
+                                close_http_slot(mut http_slots, mut http_h2, mut poll, si)
+                                break
+                            }
+                            let hs = std.text.from_utf8_lossy(view[0u64..hend])
+                            let clen = parse_header_u64(hs, "content-length") ?? 0u64
+                            if clen > MAX_HTTP_BODY {
+                                let _ = send_http_json(http_slots[si].raw_fd, "413 Payload Too Large", "{\"ok\":false,\"error\":\"payload_too_large\"}\n", false)
+                                close_http_slot(mut http_slots, mut http_h2, mut poll, si)
+                                break
+                            }
+                            if view.len() < hend + clen {
+                                break
+                            }
 
-                        let conn_hdr = ascii_lower(parse_header_str(head_str, "connection") ?? "")
-                        let keep_alive = conn_hdr != "close"
+                            let bb = wire.clone_bytes(view[hend..(hend + clen)])
+                            http_slots[si].rx.consume(hend + clen)
 
-                        let lines = head_str.split("\r\n")
-                        let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
-                        if parts.len() < 2u64 {
-                            let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"bad_request\"}\n", false)
-                            close_conn_slot(mut http_slots, mut poll, si)
-                            break
+                            let conn_hdr = ascii_lower(parse_header_str(hs, "connection") ?? "")
+                            let ka = conn_hdr != "close"
+
+                            let lines = hs.split("\r\n")
+                            let parts = if !lines.is_empty() { lines[0].split(" ") } else { [] }
+                            if parts.len() < 2u64 {
+                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"bad_request\"}\n", false)
+                                close_http_slot(mut http_slots, mut http_h2, mut poll, si)
+                                break
+                            }
+                            (parts[0].clone(), parts[1].clone(), hs, bb, ka, 0u32)
                         }
-                        let method = parts[0]
-                        let target = parts[1]
+
                         let qsplit = target.split("?")
                         let path = qsplit[0]
                         let query = if qsplit.len() > 1u64 { qsplit[1] } else { "" }
 
                         if path == "/health" {
                             let hjson = build_health_json(config, mvsr, sw)
-                            let sent = send_http_json(http_slots[si].raw_fd, "200 OK", hjson, keep_alive)
-                            if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            let sent = send_client_json(http_slots, mut http_h2, si, h2_sid, "200 OK", hjson, keep_alive)
+                            if !sent || (!keep_alive && h2_sid == 0u32) { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                             continue
                         }
 
@@ -1046,9 +1109,9 @@ pub fn run(config: Config) -> u8 needs {
                         if !config.cluster_token.is_empty() {
                             let supplied = parse_header_str(head_str, "x-cluster-token") ?? ""
                             if !wire.ct_eq_str(supplied, config.cluster_token) {
-                                let _ = send_http_json(http_slots[si].raw_fd, "401 Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}\n", false)
-                                close_conn_slot(mut http_slots, mut poll, si)
-                                break
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "401 Unauthorized", "{\"ok\":false,\"error\":\"unauthorized\"}\n", false)
+                                if h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
+                                continue
                             }
                         }
 
@@ -1068,13 +1131,13 @@ pub fn run(config: Config) -> u8 needs {
                                 j = "${j}{\"key\":\"${k_esc}\",\"value\":\"${v_esc}\"}"
                             }
                             j = "${j}]}\n"
-                            let sent = send_http_json(http_slots[si].raw_fd, "200 OK", j, keep_alive)
-                            if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            let sent = send_client_json(http_slots, mut http_h2, si, h2_sid, "200 OK", j, keep_alive)
+                            if !sent || (!keep_alive && h2_sid == 0u32) { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                             continue
                         } else if path == "/v1/admin/corrupt" && method == "POST" {
                             if !config.enable_fault_injection {
-                                let _ = send_http_json(http_slots[si].raw_fd, "403 Forbidden", "{\"ok\":false,\"error\":\"fault_injection_disabled\"}\n", keep_alive)
-                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "403 Forbidden", "{\"ok\":false,\"error\":\"fault_injection_disabled\"}\n", keep_alive)
+                                if !keep_alive && h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                 continue
                             }
                             let sid_s = query_param(query, "shard") ?? "0"
@@ -1093,10 +1156,10 @@ pub fn run(config: Config) -> u8 needs {
                                 for ai in 0u64..raw_acts.len() {
                                     sacts.push(multivsr.ShardAction { shard_id: sid, action: raw_acts[ai].clone() })
                                 }
-                                process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+                                process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut http_h2, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                             }
-                            let sent = send_http_json(http_slots[si].raw_fd, "200 OK", "{\"ok\":true,\"corrupted_op\":${cop}}\n", keep_alive)
-                            if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            let sent = send_client_json(http_slots, mut http_h2, si, h2_sid, "200 OK", "{\"ok\":true,\"corrupted_op\":${cop}}\n", keep_alive)
+                            if !sent || (!keep_alive && h2_sid == 0u32) { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                             continue
                         } else if path == "/v1/admin/snapshot" && method == "POST" {
                             let compacted = 0u64
@@ -1116,13 +1179,13 @@ pub fn run(config: Config) -> u8 needs {
                                     .None => {}
                                 }
                             }
-                            let sent = send_http_json(http_slots[si].raw_fd, "200 OK", "{\"ok\":true,\"compacted_shards\":${compacted}}\n", keep_alive)
-                            if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            let sent = send_client_json(http_slots, mut http_h2, si, h2_sid, "200 OK", "{\"ok\":true,\"compacted_shards\":${compacted}}\n", keep_alive)
+                            if !sent || (!keep_alive && h2_sid == 0u32) { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                             continue
                         } else if path == "/v1/shards" && method == "GET" {
                             let sjson = build_shards_json(config, mvsr)
-                            let sent = send_http_json(http_slots[si].raw_fd, "200 OK", sjson, keep_alive)
-                            if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            let sent = send_client_json(http_slots, mut http_h2, si, h2_sid, "200 OK", sjson, keep_alive)
+                            if !sent || (!keep_alive && h2_sid == 0u32) { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                             continue
                         } else if path.starts_with("/v1/shards/") && path.ends_with("/migrate") && method == "POST" {
                             let parts_p = path.split("/")
@@ -1150,23 +1213,23 @@ pub fn run(config: Config) -> u8 needs {
                                 .None => .None
                             }
                             let .Some(sid) = sid_opt else {
-                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid_shard_id\"}\n", keep_alive)
-                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid_shard_id\"}\n", keep_alive)
+                                if !keep_alive && h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                 continue
                             }
                             let .Some(old_id) = from_opt else {
-                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"missing_from\"}\n", keep_alive)
-                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "400 Bad Request", "{\"ok\":false,\"error\":\"missing_from\"}\n", keep_alive)
+                                if !keep_alive && h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                 continue
                             }
                             let .Some(new_id) = to_opt else {
-                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"missing_to\"}\n", keep_alive)
-                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "400 Bad Request", "{\"ok\":false,\"error\":\"missing_to\"}\n", keep_alive)
+                                if !keep_alive && h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                 continue
                             }
                             if sid >= mvsr.num_shards || new_id.to_u64() >= config.peers.len() {
-                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"shard_or_peer_out_of_range\"}\n", keep_alive)
-                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "400 Bad Request", "{\"ok\":false,\"error\":\"shard_or_peer_out_of_range\"}\n", keep_alive)
+                                if !keep_alive && h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                 continue
                             }
                             match mvsr.shards[sid.to_u64()].start_shard_migration(old_id, new_id, now_ms) {
@@ -1174,6 +1237,7 @@ pub fn run(config: Config) -> u8 needs {
                                     let target_epoch = mvsr.shards[sid.to_u64()].config_epoch
                                     pending_migs.push(PendingMigration {
                                         slot_idx: si,
+                                        h2_stream_id: h2_sid,
                                         shard_id: sid,
                                         epoch: target_epoch,
                                         started_ms: now_ms,
@@ -1183,26 +1247,26 @@ pub fn run(config: Config) -> u8 needs {
                                     for ai in 0u64..raw_acts.len() {
                                         sacts.push(multivsr.ShardAction { shard_id: sid, action: raw_acts[ai].clone() })
                                     }
-                                    process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+                                    process_vsr_actions(sacts, mut peer_tx, mut mesh_tls, mut http_slots, mut http_h2, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                                     if !http_slots[si].alive { break }
                                 }
                                 .Err(reason) => {
                                     if reason == "not_leader" {
                                         let lh = mvsr.shards[sid.to_u64()].primary_idx()
                                         let lhttp = if lh.to_u64() < config.peers.len() { config.peers[lh.to_u64()].http_addr.clone() } else { "" }
-                                        let sent = send_http_json(http_slots[si].raw_fd, "409 Conflict", "{\"ok\":false,\"error\":\"not_leader\",\"leader\":${lh},\"leader_http\":\"${json_escape(lhttp)}\"}\n", keep_alive)
-                                        if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                        let sent = send_client_json(http_slots, mut http_h2, si, h2_sid, "409 Conflict", "{\"ok\":false,\"error\":\"not_leader\",\"leader\":${lh},\"leader_http\":\"${json_escape(lhttp)}\"}\n", keep_alive)
+                                        if !sent || (!keep_alive && h2_sid == 0u32) { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                     } else {
-                                        let sent = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"${json_escape(reason)}\"}\n", keep_alive)
-                                        if !sent || !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                        let sent = send_client_json(http_slots, mut http_h2, si, h2_sid, "400 Bad Request", "{\"ok\":false,\"error\":\"${json_escape(reason)}\"}\n", keep_alive)
+                                        if !sent || (!keep_alive && h2_sid == 0u32) { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                     }
                                 }
                             }
                             continue
                         } else if path == "/v1/txn" && method == "POST" {
                             let .Some(txn_ops) = parse_txn_body(body_bytes) else {
-                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid_txn\"}\n", keep_alive)
-                                if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "400 Bad Request", "{\"ok\":false,\"error\":\"invalid_txn\"}\n", keep_alive)
+                                if !keep_alive && h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                 continue
                             }
                             let cid = parse_header_u64(head_str, "x-client-id") ?? next_local_cid
@@ -1210,6 +1274,7 @@ pub fn run(config: Config) -> u8 needs {
                             let rnum = parse_header_u64(head_str, "x-request-num") ?? 1u64
                             pending.push(PendingHttp {
                                 slot_idx: si,
+                                h2_stream_id: h2_sid,
                                 client_id: cid,
                                 request_num: rnum,
                                 started_ms: now_ms,
@@ -1221,7 +1286,7 @@ pub fn run(config: Config) -> u8 needs {
                                 request_num: rnum,
                                 cmd: .Txn { ops: txn_ops },
                             }, now_ms)
-                            process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+                            process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut http_h2, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                             if !http_slots[si].alive { break }
                             continue
                         } else if path.starts_with("/v1/kv/") || path.starts_with("/v1/cas/") {
@@ -1232,9 +1297,9 @@ pub fn run(config: Config) -> u8 needs {
                                 url_decode(std.text.from_utf8_lossy(pb[8u64..pb.len()]))
                             }
                             if std.bytes.of_str(key).len() > vsr.MAX_KEY_LEN {
-                                let _ = send_http_json(http_slots[si].raw_fd, "400 Bad Request", "{\"ok\":false,\"error\":\"key_too_large\"}\n", false)
-                                close_conn_slot(mut http_slots, mut poll, si)
-                                break
+                                let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "400 Bad Request", "{\"ok\":false,\"error\":\"key_too_large\"}\n", false)
+                                if h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
+                                continue
                             }
                             let cid = parse_header_u64(head_str, "x-client-id") ?? next_local_cid
                             next_local_cid = next_local_cid + 1u64
@@ -1258,6 +1323,7 @@ pub fn run(config: Config) -> u8 needs {
                                 .Some(c) => {
                                     pending.push(PendingHttp {
                                         slot_idx: si,
+                                        h2_stream_id: h2_sid,
                                         client_id: cid,
                                         request_num: rnum,
                                         started_ms: now_ms,
@@ -1269,24 +1335,23 @@ pub fn run(config: Config) -> u8 needs {
                                         request_num: rnum,
                                         cmd: c,
                                     }, now_ms)
-                                    process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+                                    process_vsr_actions(acts, mut peer_tx, mut mesh_tls, mut http_slots, mut http_h2, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
                                     // If request completed synchronously (e.g. lease GET / 1-node), keep draining!
                                     if !http_slots[si].alive { break }
                                 }
                                 .None => {
-                                    let _ = send_http_json(http_slots[si].raw_fd, "405 Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}\n", false)
-                                    close_conn_slot(mut http_slots, mut poll, si)
-                                    break
+                                    let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "405 Method Not Allowed", "{\"ok\":false,\"error\":\"method_not_allowed\"}\n", false)
+                                    if h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                                 }
                             }
                         } else {
-                            let _ = send_http_json(http_slots[si].raw_fd, "404 Not Found", "{\"ok\":false,\"error\":\"not_found\"}\n", keep_alive)
-                            if !keep_alive { close_conn_slot(mut http_slots, mut poll, si); break }
+                            let _ = send_client_json(http_slots, mut http_h2, si, h2_sid, "404 Not Found", "{\"ok\":false,\"error\":\"not_found\"}\n", keep_alive)
+                            if !keep_alive && h2_sid == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, si); break }
                         }
                     }
 
                     if closed && http_slots[si].alive {
-                        close_conn_slot(mut http_slots, mut poll, si)
+                        close_http_slot(mut http_slots, mut http_h2, mut poll, si)
                     }
                 }
             }
@@ -1299,7 +1364,7 @@ pub fn run(config: Config) -> u8 needs {
             send_peer_frame(mut peer_tx, mut mesh_tls, config.peers, config.cluster_token, sw_out[oi].to, TAG_SWIM, enc, now_ms)
         }
         let vsr_acts = mvsr.tick(now_ms)
-        process_vsr_actions(vsr_acts, mut peer_tx, mut mesh_tls, mut http_slots, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
+        process_vsr_actions(vsr_acts, mut peer_tx, mut mesh_tls, mut http_slots, mut http_h2, mut pending, mut pending_migs, mut shard_wal_fds, mut poll, config, now_ms)
         otel_flush(mut otel_rt, now_ms, false)
 
         // 2b. Automatic periodic log compaction when uncompacted applied ops reach `snapshot_threshold`.
@@ -1330,8 +1395,8 @@ pub fn run(config: Config) -> u8 needs {
             let p = pending[pi]
             if now_ms >= p.started_ms + CLIENT_TIMEOUT_MS {
                 if p.slot_idx < http_slots.len() && http_slots[p.slot_idx].alive {
-                    let _ = send_http_json(http_slots[p.slot_idx].raw_fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"timeout\"}\n", false)
-                    close_conn_slot(mut http_slots, mut poll, p.slot_idx)
+                    let _ = send_client_json(http_slots, mut http_h2, p.slot_idx, p.h2_stream_id, "503 Service Unavailable", "{\"ok\":false,\"error\":\"timeout\"}\n", false)
+                    if p.h2_stream_id == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, p.slot_idx) }
                 }
             } else {
                 still_pending.push(p)
@@ -1344,8 +1409,8 @@ pub fn run(config: Config) -> u8 needs {
             let pm = pending_migs[mi]
             if now_ms >= pm.started_ms + CLIENT_TIMEOUT_MS {
                 if pm.slot_idx < http_slots.len() && http_slots[pm.slot_idx].alive {
-                    let _ = send_http_json(http_slots[pm.slot_idx].raw_fd, "503 Service Unavailable", "{\"ok\":false,\"error\":\"migration_timeout\"}\n", false)
-                    close_conn_slot(mut http_slots, mut poll, pm.slot_idx)
+                    let _ = send_client_json(http_slots, mut http_h2, pm.slot_idx, pm.h2_stream_id, "503 Service Unavailable", "{\"ok\":false,\"error\":\"migration_timeout\"}\n", false)
+                    if pm.h2_stream_id == 0u32 { close_http_slot(mut http_slots, mut http_h2, mut poll, pm.slot_idx) }
                 }
             } else {
                 still_migs.push(pm)
@@ -1358,7 +1423,7 @@ pub fn run(config: Config) -> u8 needs {
             if http_slots[si].alive {
                 let lim = if http_slots[si].rx.len() > 0u64 { HTTP_HEADER_TIMEOUT_MS } else { HTTP_IDLE_TIMEOUT_MS }
                 if now_ms >= http_slots[si].last_active_ms + lim {
-                    close_conn_slot(mut http_slots, mut poll, si)
+                    close_http_slot(mut http_slots, mut http_h2, mut poll, si)
                 }
             }
         }

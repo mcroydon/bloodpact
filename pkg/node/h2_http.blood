@@ -1,0 +1,126 @@
+/// HTTP/2 (`h2c` prior-knowledge) client API framing helpers for `bloodpact` `pkg/node`.
+///
+/// Reuses Blood's pure-Blood sans-I/O `http.H2Conn` (`H2Mode.Buffered`) so callers (`bloodbal`,
+/// `b4`, `bloodrow`, `curl --http2-prior-knowledge`) can multiplex concurrent `/v1/kv/*`,
+/// `/v1/cas/*`, `/v1/list`, `/v1/txn`, `/v1/shards`, and `/health` requests over one TCP socket.
+namespace node;
+
+priv fn h2_has_full_preface(buf: [u8]) -> bool {
+    let pref = std.bytes.of_str(http.H2_PREFACE)
+    if buf.len() < pref.len() { return false }
+    std.bytes.eq(buf[0u64..pref.len()], pref)
+}
+
+priv fn h2_is_preface_prefix(buf: [u8]) -> bool {
+    let pref = std.bytes.of_str(http.H2_PREFACE)
+    if buf.is_empty() || buf.len() >= pref.len() { return false }
+    std.bytes.eq(buf, pref[0u64..buf.len()])
+}
+
+priv fn h2_status_code_from_line(status: str) -> str {
+    let b = std.bytes.of_str(status)
+    let end = for i in 0u64..b.len() {
+        if b[i] == 32u8 { break i }
+    } else {
+        b.len()
+    }
+    if end == 3u64 { std.text.from_utf8_lossy(b[0u64..3u64]) } else { "200" }
+}
+
+priv fn h2_open_server_conn(raw_fd: i32) -> Option<http.H2Conn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let key = try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16])
+    }
+    let cfg = http.H2Config {
+        mode: .Buffered,
+        max_streams: 128u32,
+        max_body: MAX_HTTP_BODY,
+        max_send_body: 67_108_864u64,
+        max_buffered: 8_388_608u64,
+        max_send_buffered: 16_777_216u64,
+        initial_stream_window: http.H2_STREAM_WINDOW,
+        connection_window: http.H2_CONNECTION_WINDOW,
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let c = http.H2Conn.open_with_key(.Server, cfg, key, mut out)
+    let empty: [u8; 0] = []
+    if !out.is_empty() && !send_all(raw_fd, out.view_of(), empty) {
+        return .None
+    }
+    .Some(move c)
+}
+
+/// Sends a JSON response over either HTTP/1.1 (`h2_stream_id == 0`) or HTTP/2 (`h2_stream_id > 0`).
+priv fn send_client_json(
+    http_slots: Vec<ConnSlot>,
+    mut http_h2: Vec<Option<http.H2Conn>>,
+    slot_idx: u64,
+    h2_stream_id: u32,
+    status: str,
+    body: str,
+    keep_alive: bool,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if slot_idx >= http_slots.len() || !http_slots[slot_idx].alive { return false }
+    let raw_fd = http_slots[slot_idx].raw_fd
+    if h2_stream_id == 0u32 {
+        return send_http_json(raw_fd, status, body, keep_alive)
+    }
+    if slot_idx >= http_h2.len() { return false }
+    let taken = std.mem.replace(mut http_h2[slot_idx], .None)
+    let .Some(c) = move taken else { return false }
+    let bb = std.bytes.of_str(body)
+    let msg = http.H2Message {
+        headers: [
+            http.H2Field.new(std.bytes.of_str(":status"), std.bytes.of_str(h2_status_code_from_line(status))),
+            http.H2Field.new(std.bytes.of_str("content-type"), std.bytes.of_str("application/json")),
+            http.H2Field.new(std.bytes.of_str("content-length"), std.bytes.of_str("${bb.len()}")),
+            http.H2Field.new(std.bytes.of_str("x-content-type-options"), std.bytes.of_str("nosniff")),
+            http.H2Field.new(std.bytes.of_str("server"), std.bytes.of_str("bloodpact/${wire.BLOODPACT_VERSION}")),
+        ],
+        body: bb,
+        trailers: [],
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    let ok = try {
+        c.respond(h2_stream_id, move msg, mut out)?
+        true
+    } catch { http.H2Error { .. } => false }
+    http_h2[slot_idx] = .Some(move c)
+    if !ok { return false }
+    let empty: [u8; 0] = []
+    send_all(raw_fd, out.view_of(), empty)
+}
+
+/// Converts an inbound `http.H2Message` into `(method, target, synthetic_head_str, body_bytes)`.
+priv fn h2_message_to_req_parts(move msg: http.H2Message) -> (str, str, str, Vec<u8>) {
+    let method = ""
+    let target = "/"
+    let hbuf = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..msg.headers.len() {
+        let nb = msg.headers[i].name.view_of()
+        let vb = msg.headers[i].value.view_of()
+        if std.bytes.eq(nb, std.bytes.of_str(":method")) {
+            method = std.text.from_utf8_lossy(vb)
+        } else if std.bytes.eq(nb, std.bytes.of_str(":path")) {
+            target = std.text.from_utf8_lossy(vb)
+        } else if !nb.is_empty() && nb[0u64] != 58u8 {
+            hbuf.push_bytes(nb)
+            hbuf.push_str(": ")
+            hbuf.push_bytes(vb)
+            hbuf.push_str("\r\n")
+        }
+    }
+    let head_str = "${method} ${target} HTTP/2\r\n${std.text.from_utf8_lossy(hbuf.view_of())}\r\n"
+    (method, target, head_str, msg.body)
+}
+
+/// Closes an HTTP connection slot and drops any associated `http.H2Conn`.
+priv fn close_http_slot(
+    mut http_slots: Vec<ConnSlot>,
+    mut http_h2: Vec<Option<http.H2Conn>>,
+    mut poll: std.sys.Poller,
+    si: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if si < http_h2.len() { http_h2[si] = .None }
+    close_conn_slot(mut http_slots, mut poll, si)
+}

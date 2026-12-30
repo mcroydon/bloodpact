@@ -49,12 +49,10 @@ def make_ca_and_certs(d, prefix="ca"):
             "keyUsage=critical,keyCertSign,cRLSign\n"
             "subjectKeyIdentifier=hash\n"
         )
-    run_ssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ca_key_raw])
-    run_ssl(["pkcs8", "-topk8", "-nocrypt", "-in", ca_key_raw, "-out", ca_key])
-    run_ssl(["req", "-x509", "-new", "-sha256", "-key", ca_key, "-days", "2", "-config", ca_cfg, "-out", ca_crt])
+    run_ssl(["genpkey", "-algorithm", "ED25519", "-out", ca_key])
+    run_ssl(["req", "-x509", "-new", "-key", ca_key, "-days", "2", "-config", ca_cfg, "-out", ca_crt])
 
     def issue(name):
-        k_raw = os.path.join(d, f"{name}_raw.key")
         key = os.path.join(d, f"{name}.key")
         csr = os.path.join(d, f"{name}.csr")
         crt = os.path.join(d, f"{name}.crt")
@@ -62,16 +60,15 @@ def make_ca_and_certs(d, prefix="ca"):
         with open(ext, "w") as f:
             f.write(
                 "basicConstraints=CA:FALSE\n"
-                "keyUsage=digitalSignature,keyEncipherment\n"
+                "keyUsage=digitalSignature\n"
                 "extendedKeyUsage=serverAuth,clientAuth\n"
                 "subjectKeyIdentifier=hash\n"
                 "authorityKeyIdentifier=keyid,issuer\n"
                 "subjectAltName=DNS:localhost,DNS:bloodpact-peer,IP:127.0.0.1\n"
             )
-        run_ssl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", k_raw])
-        run_ssl(["pkcs8", "-topk8", "-nocrypt", "-in", k_raw, "-out", key])
-        run_ssl(["req", "-new", "-sha256", "-key", key, "-subj", f"/CN={name}", "-out", csr])
-        run_ssl(["x509", "-req", "-sha256", "-days", "2", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-extfile", ext, "-out", crt])
+        run_ssl(["genpkey", "-algorithm", "ED25519", "-out", key])
+        run_ssl(["req", "-new", "-key", key, "-subj", f"/CN={name}", "-out", csr])
+        run_ssl(["x509", "-req", "-days", "2", "-in", csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-extfile", ext, "-out", crt])
         return crt, key
 
     return ca_crt, issue
@@ -93,15 +90,24 @@ def http_req(port, method, path, body=b"", headers=None):
 def wait_leader(http_ports, timeout=10.0):
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout:
+        ready_count = 0
+        best_view = -1
+        leader = None
         for idx, pt in enumerate(http_ports):
             try:
                 st, _, body = http_req(pt, "GET", "/health")
                 if st == 200:
+                    ready_count += 1
                     j = json.loads(body.decode("utf-8"))
-                    if j.get("is_primary") is True and len(j.get("alive_peers", [])) >= 2:
-                        return idx, pt
+                    v = int(j.get("view", 0))
+                    if j.get("is_primary") is True and j.get("status") == "normal" and len(j.get("alive_peers", [])) >= 2:
+                        if v > best_view:
+                            best_view = v
+                            leader = (idx, pt)
             except Exception:
                 pass
+        if ready_count == len(http_ports) and leader is not None:
+            return leader
         time.sleep(0.1)
     return None, None
 
@@ -191,11 +197,26 @@ def main():
         parent_id = "0123456789abcdef"
         in_tp = f"00-{trace_id}-{parent_id}-01"
 
-        st_put, hdr_put, body_put = http_req(
-            leader_port, "PUT", "/v1/kv/mtls-key",
-            body=b"hello-mtls-quorum",
-            headers={"traceparent": in_tp},
-        )
+        for _ in range(6):
+            st_put, hdr_put, body_put = http_req(
+                leader_port, "PUT", "/v1/kv/mtls-key",
+                body=b"hello-mtls-quorum",
+                headers={"traceparent": in_tp},
+            )
+            if st_put == 200:
+                break
+            if st_put == 409:
+                try:
+                    lh = json.loads(body_put.decode("utf-8")).get("leader_http", "")
+                    if ":" in lh:
+                        leader_port = int(lh.rsplit(":", 1)[1])
+                        continue
+                except Exception:
+                    pass
+            time.sleep(0.3)
+            li2, lp2 = wait_leader(http_ports, timeout=5.0)
+            if lp2 is not None:
+                leader_idx, leader_port = li2, lp2
         st_get, _, body_get = http_req(leader_port, "GET", "/v1/kv/mtls-key")
         get_val = json.loads(body_get.decode("utf-8")).get("value") if st_get == 200 else None
         check(
@@ -269,6 +290,23 @@ def main():
             got_span is not None and got_span.get("parentSpanId", "").lower() == parent_id,
             f"span={got_span.get('name') if got_span else None} batches={len(collected)}",
         )
+
+        # 4. Verify HTTP/2 (h2c prior-knowledge) PUT + GET against the Ed25519 mTLS leader
+        h2_put = subprocess.run(
+            ["curl", "-sS", "--http2-prior-knowledge", "-X", "PUT", "--data-binary", "hello-h2-bloodpact", f"http://127.0.0.1:{leader_port}/v1/kv/h2_probe_key"],
+            capture_output=True, text=True, timeout=5,
+        )
+        h2_get = subprocess.run(
+            ["curl", "-sS", "--http2-prior-knowledge", f"http://127.0.0.1:{leader_port}/v1/kv/h2_probe_key"],
+            capture_output=True, text=True, timeout=5,
+        )
+        h2_ok = (
+            h2_put.returncode == 0
+            and '"ok":true' in h2_put.stdout
+            and h2_get.returncode == 0
+            and '"value":"hello-h2-bloodpact"' in h2_get.stdout
+        )
+        check("http2:h2c_kv_put_get_over_ed25519_mtls_cluster", h2_ok, f"put={h2_put.stdout.strip()[:80]} get={h2_get.stdout.strip()[:80]}")
     finally:
         for p in procs:
             try:

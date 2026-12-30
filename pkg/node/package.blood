@@ -2,7 +2,7 @@
 /// `pkg/wal`, framed peer TCP transport, and the HTTP/1.1 JSON client API.
 Package {
     name: "node"
-    version: "0.3.0"
+    version: "0.3.5"
     src: "."
     deps: [
         Dep { name: "wire", caps: [] }
@@ -10,9 +10,11 @@ Package {
         Dep { name: "vsr", caps: [] }
         Dep { name: "multivsr", caps: [] }
         Dep { name: "wal", caps: [.Fs] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
     ]
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }
