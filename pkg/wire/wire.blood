@@ -4,7 +4,7 @@
 /// so untrusted or corrupted network/disk bytes return `Error` instead of trapping.
 namespace wire;
 
-pub const BLOODPACT_VERSION: str = "0.3.2"
+pub const BLOODPACT_VERSION: str = "0.3.3"
 pub const FRAME_MAGIC: u32 = 0x54435042u32 // "BPCT" little-endian
 pub const FRAME_HEADER_LEN: u64 = 12u64
 pub const MAX_FRAME_PAYLOAD: u64 = 16_777_216u64 // 16 MiB cap
