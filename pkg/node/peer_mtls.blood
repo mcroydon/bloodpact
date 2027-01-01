@@ -453,7 +453,7 @@ priv fn peer_tx_connect_mtls(
     let now_ts = std.sys.Clock.wall()
     let shared_roots = std.sync.Shared.new(move roots)
     let conn_res: Result<tls.Conn, tls.Error> = try {
-        .Ok(tls.Tls.open_client(tls.ServerName.Dns { name: rt.server_name.clone() }, shared_roots, ["bloodpact-mtls/1"], [], seed, now_ts)?)
+        .Ok(tls.Tls.open_client(tls.ServerName.Dns { name: rt.server_name.clone() }, shared_roots, ["bloodpact-mtls/1"], [], [], seed, now_ts)?)
     } catch { e => .Err(e) }
     std.sync.Shared.release(move shared_roots)
     let .Ok(conn) = move conn_res else {
@@ -570,7 +570,7 @@ priv fn peer_tx_connect_mtls(
     .Some(std.os.into_raw(move fd))
 }
 
-priv fn peer_tx_seal_and_send(mut rt: PeerMeshTls, idx: u64, raw_fd: i32, framed: [u8]) -> bool needs { std.sys.Net, tls.Tls } {
+priv fn peer_tx_seal_and_send(mut rt: PeerMeshTls, idx: u64, raw_fd: i32, framed: [u8]) -> bool needs { std.sys.Net, tls.Tls, std.os.Libc } {
     if idx >= rt.tx_slots.len() { return false }
     let taken = std.mem.replace(mut rt.tx_slots[idx], PeerTxTls.Plain)
     match move taken {
@@ -600,7 +600,7 @@ priv fn peer_in_process_mtls(
     mut wire_rx: std.bytes.Bytes,
     mut plain_rx: std.bytes.Bytes,
     now_s: i64,
-) -> (bool, bool) needs { std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
+) -> (bool, bool) needs { std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto, std.os.Libc } {
     if idx >= rt.in_slots.len() { return (false, false) }
     let taken = std.mem.replace(mut rt.in_slots[idx], PeerInTls.Plain)
     match move taken {

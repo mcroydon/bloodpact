@@ -115,7 +115,7 @@ priv fn now_ms_monotonic() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
 }
 
-priv fn close_conn_slot(mut slots: Vec<ConnSlot>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_conn_slot(mut slots: Vec<ConnSlot>, mut poll: std.sys.Poller, idx: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if !slots[idx].alive { return }
     let rfd = slots[idx].raw_fd
     slots[idx].alive = false
@@ -127,7 +127,7 @@ priv fn close_conn_slot(mut slots: Vec<ConnSlot>, mut poll: std.sys.Poller, idx:
     }
 }
 
-priv fn send_all(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn send_all(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let f = std.os.from_raw(raw_fd)
     let h_off = 0u64
     let b_off = 0u64
@@ -161,14 +161,14 @@ priv fn send_all(raw_fd: i32, head: [u8], body: [u8]) -> bool needs { std.sys.Ne
     ok
 }
 
-priv fn send_http_json(raw_fd: i32, status: str, body: str, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock } {
+priv fn send_http_json(raw_fd: i32, status: str, body: str, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     let bb = std.bytes.of_str(body)
     let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
     let head = "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\nContent-Length: ${bb.len()}\r\nConnection: ${conn_hdr}\r\nX-Content-Type-Options: nosniff\r\nServer: bloodpact/${wire.BLOODPACT_VERSION}\r\n\r\n"
     send_all(raw_fd, std.bytes.of_str(head), bb)
 }
 
-priv fn send_nonblocking_full(raw_fd: i32, bytes: [u8]) -> bool needs { std.sys.Net } {
+priv fn send_nonblocking_full(raw_fd: i32, bytes: [u8]) -> bool needs { std.sys.Net, std.os.Libc } {
     let f = std.os.from_raw(raw_fd)
     let off = 0u64
     let empty: [u8; 0] = []
@@ -198,7 +198,7 @@ priv fn send_peer_frame(
     tag: u8,
     payload: [u8],
     now_ms: u64,
-) needs { std.sys.Clock, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto } {
+) needs { std.sys.Clock, std.sys.Net, std.sys.Random, tls.Tls, crypto.Crypto, std.os.Libc } {
     let idx = to_id.to_u64()
     if idx >= peers.len() || idx >= peer_tx.len() { return }
     let tbytes = std.bytes.of_str(cluster_token)
@@ -349,7 +349,7 @@ priv fn format_reply_json(rep: vsr.ClientReply, peers: Vec<PeerEndpoint>) -> (st
     }
 }
 
-priv fn reopen_wal_fd(mut shard_wal_fds: Vec<i32>, data_dir: str, shard_id: u32) needs { std.sys.Fs } {
+priv fn reopen_wal_fd(mut shard_wal_fds: Vec<i32>, data_dir: str, shard_id: u32) needs { std.sys.Fs, std.os.Libc } {
     let idx = shard_id.to_u64()
     if idx >= shard_wal_fds.len() { return }
     if shard_wal_fds[idx] >= 0i32 {
@@ -384,7 +384,7 @@ priv fn process_vsr_actions(
     mut poll: std.sys.Poller,
     config: Config,
     now_ms: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, crypto.Crypto, std.os.Libc } {
     for i in 0u64..actions.len() {
         let sa = actions[i].clone()
         match sa.action {
@@ -679,7 +679,7 @@ priv fn build_health_json(config: Config, mvsr: multivsr.Node, sw: swim.Node) ->
 
 /// Runs a live `bloodpact` cluster node (HTTP/1.1 client API + framed TCP SWIM/VSR mesh + WAL).
 pub fn run(config: Config) -> u8 needs {
-    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls, crypto.Crypto
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, tls.Tls, crypto.Crypto, std.os.Libc
 } fails { RunError } {
     if !config.data_dir.is_empty() {
         try { wal.ensure_dir(config.data_dir)? } catch {

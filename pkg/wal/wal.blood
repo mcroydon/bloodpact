@@ -170,7 +170,7 @@ pub fn open_append_fd(path: str) -> i32 needs { std.sys.Fs } fails { std.sys.IoE
 }
 
 /// Appends one checksummed WAL record to an already-open append FD (eliminates 2 syscalls/op!).
-pub fn append_entry_fd(raw_fd: i32, entry: vsr.LogEntry, sync_disk: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn append_entry_fd(raw_fd: i32, entry: vsr.LogEntry, sync_disk: bool) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
     let rec = encode_record(entry)
     let fd = std.os.from_raw(raw_fd)
     let res: Result<bool, std.sys.IoError> = try {

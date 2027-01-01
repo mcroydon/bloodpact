@@ -1,12 +1,12 @@
 # bloodpact
 
-**Unbreakable distributed consensus & cluster membership in 100% pure Blood (`0.0.28`)** — zero `unsafe`, `0` lint findings, statically-linked **AWS-LC TLS 1.3 & Ed25519 Peer mTLS**, **HTTP/2 (`h2c`)**, **OpenTelemetry**, MIT licensed.
+**Unbreakable distributed consensus & cluster membership in 100% pure Blood (`0.0.30`)** — zero `unsafe`, `0` lint findings, statically-linked **AWS-LC TLS 1.3 & Ed25519 Peer mTLS**, **HTTP/2 (`h2c`)**, **OpenTelemetry**, MIT licensed.
 
 Built to give **`b4`** (S3/R2 object store), **`bloodrow`** (serverless SQLite 3 / D1), **`bloodkey`**, and **`bloodmist`** a small, auditable, storage-fault-tolerant distributed core that scales down to a single embedded node and scales up across multi-node clusters.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│  bloodpact (Blood 0.0.28 · AWS-LC Ed25519 Peer mTLS · 0 unsafe · 0 lints)  │
+│  bloodpact (Blood 0.0.30 · AWS-LC Ed25519 Peer mTLS · 0 unsafe · 0 lints)  │
 ├─────────────────────────────────────┬──────────────────────────────────────┤
 │  Layer 1: SWIM + Lifeguard          │  Layer 2: VSR + PAR + Multi-VSR      │
 │  (pkg/swim, caps: [])               │  (pkg/vsr, pkg/multivsr, caps: [])   │

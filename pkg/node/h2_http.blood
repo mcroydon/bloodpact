@@ -27,7 +27,7 @@ priv fn h2_status_code_from_line(status: str) -> str {
     if end == 3u64 { std.text.from_utf8_lossy(b[0u64..3u64]) } else { "200" }
 }
 
-priv fn h2_open_server_conn(raw_fd: i32) -> Option<http.H2Conn> needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+priv fn h2_open_server_conn(raw_fd: i32) -> Option<http.H2Conn> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let key = try { std.crypto.SipKey.random()? } catch {
         std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16])
     }
@@ -59,7 +59,7 @@ priv fn send_client_json(
     status: str,
     body: str,
     keep_alive: bool,
-) -> bool needs { std.sys.Net, std.sys.Clock } {
+) -> bool needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
     if slot_idx >= http_slots.len() || !http_slots[slot_idx].alive { return false }
     let raw_fd = http_slots[slot_idx].raw_fd
     if h2_stream_id == 0u32 {
@@ -120,7 +120,7 @@ priv fn close_http_slot(
     mut http_h2: Vec<Option<http.H2Conn>>,
     mut poll: std.sys.Poller,
     si: u64,
-) needs { std.sys.Net, std.sys.Poll } {
+) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
     if si < http_h2.len() { http_h2[si] = .None }
     close_conn_slot(mut http_slots, mut poll, si)
 }
